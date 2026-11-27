@@ -7,6 +7,7 @@
 //   brink watchdog    on|off|status - the revive-after-kill daemon (win32)
 //   brink revive      manually revive the newest dead mid-work session
 //   brink cancel      abort a pending watchdog auto-revive (inside its cancel window)
+//   brink fable       Fable switch at a glance: config, reading, poll, sessions, switches
 //   brink version
 // Born from the 2026-07-04 launch review: the kill switch, the doctor, and a TRUE
 // npm install story collapse into this file.
@@ -35,6 +36,29 @@ const readJson = (p) => {
 const ok = (m) => console.log('  ok    ' + m);
 const bad = (m) => console.log('  FAIL  ' + m);
 const warn = (m) => console.log('  warn  ' + m);
+const info = (m) => console.log('  info  ' + m);
+
+// Fable switch (1.4.0) helpers shared by `brink fable` and doctor.
+const nowSec = () => Math.floor(Date.now() / 1000);
+function ageText(sec) {
+  if (!Number.isFinite(sec)) return '?';
+  if (sec < 0) return 'in the future (clock skew?)';
+  if (sec < 120) return `${Math.round(sec)}s`;
+  if (sec < 7200) return `${Math.round(sec / 60)} min`;
+  if (sec < 172800) return `${(sec / 3600).toFixed(1)} h`;
+  return `${(sec / 86400).toFixed(1)} d`;
+}
+const isoOf = (epoch) => (Number.isFinite(epoch) ? new Date(epoch * 1000).toISOString() : 'unknown');
+// Does `event` carry a brink hook running `<mode>`? Walks the groups instead of
+// regex-ing a JSON.stringify of the whole hooks object (escaped quotes made that brittle).
+function hasBrinkHookMode(settings, event, mode) {
+  const re = new RegExp(`brink\\.js"?\\s+claude\\s+${mode}\\b`);
+  return ((settings && settings.hooks && settings.hooks[event]) || [])
+    .some((g) => (g.hooks || []).some((h) => re.test(String(h.command || ''))));
+}
+function loadFableModule() {
+  try { return { fm: require('./core/fable') }; } catch (e) { return { err: e }; }
+}
 
 // ---- init: delegate to install.js (it owns idempotency, backup, abort-on-bad-JSON) ----
 function init() {
@@ -105,7 +129,7 @@ function uninstall() {
     process.exit(1);
   }
   const removed = [];
-  for (const event of ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionEnd']) {
+  for (const event of ['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SessionEnd', 'StopFailure']) {
     const groups = (s.hooks && s.hooks[event]) || [];
     const kept = groups.filter((g) => !(g.hooks || []).some((h) => /brink\.js/.test(h.command || '')));
     if (kept.length !== groups.length) { s.hooks[event] = kept; removed.push(event); }
@@ -300,10 +324,28 @@ function doctor() {
   // THIS doctor process's own tree; never touches a real session. Warn-only: an
   // unclassifiable terminal just means in-place resume falls back to headless.
   if (os.platform() === 'win32') {
-    const det = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(SRC, 'detect-terminal.ps1'), '-HookPid', String(process.pid)], { encoding: 'utf8', timeout: 15000 });
+    // CLAUDE_PID (1.4.0): when doctor runs from inside a Claude Code session, the session
+    // process is named for us. Walking doctor's OWN ancestry instead misreported the
+    // terminal under Git Bash, whose MSYS fork emulation leaves parent links that the
+    // CIM walk cannot follow back to claude.exe. Classify that pid directly with the
+    // same Detect-ClaudeTerminal + Injectable formula the dispatcher uses
+    // (resume-dispatch.ps1); fall back to the ancestry walk outside a session.
+    const cpidRaw = String(process.env.CLAUDE_PID || '').trim();
+    const cpid = /^\d{1,9}$/.test(cpidRaw) ? parseInt(cpidRaw, 10) : 0;
+    let det;
+    if (cpid > 0) {
+      const ps1 = path.join(SRC, 'detect-terminal.ps1').replace(/'/g, "''");
+      const script = `. '${ps1}'; $d = Detect-ClaudeTerminal -TargetPid ${cpid}; ` +
+        "$inj = [bool]($d.HasWinConsole -and ($d.Terminal -in @('WindowsTerminal','Conhost')) -and $d.Confidence -ne 'Low'); " +
+        `[pscustomobject]@{ SessionPid = ${cpid}; Terminal = $d.Terminal; Injectable = $inj; InjectionMethod = $d.InjectionMethod } | ConvertTo-Json -Compress`;
+      det = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], { encoding: 'utf8', timeout: 15000 });
+    } else {
+      det = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(SRC, 'detect-terminal.ps1'), '-HookPid', String(process.pid)], { encoding: 'utf8', timeout: 15000 });
+    }
     let t = null; try { t = JSON.parse((det.stdout || '').trim()); } catch {}
     check('resume-in-place: terminal detected', !!(t && t.Terminal && t.Terminal !== 'Unknown'),
       'could not classify this terminal - in-place resume will fall back to headless', true);
+    if (t && t.Terminal) console.log(`        terminal: ${t.Terminal}, injectable: ${t.Injectable === true} (${cpid > 0 ? `CLAUDE_PID ${cpid}` : 'doctor process ancestry'})`);
   }
 
   // 4c. resume: claude must resolve to an absolute path (Task 8 / Task 11). Only
@@ -333,6 +375,34 @@ function doctor() {
     let daemonAlive = false;
     if (lock && lock.pid) { try { process.kill(lock.pid, 0); daemonAlive = true; } catch {} }
     check('watchdog: daemon running', daemonAlive, 'run: brink watchdog on (or brink watchdog status for detail)', true);
+  }
+
+  // 4e. Fable switch (opt-in, 1.4.0). Warn-only throughout: it is an optional layer and
+  // its absence never breaks the 5h/7d pause. `brink fable` has the full picture.
+  {
+    const { fm, err } = loadFableModule();
+    if (!fm) warn('fable: module failed to load - ' + String((err && err.message) || err).slice(0, 160));
+    else {
+      let fc = null; try { fc = fm.fableCfg(rawCfg || {}); } catch {}
+      if (!fc) warn('fable: config could not be read');
+      else if (!fc.enabled) info('fable switch disabled (opt-in: set fable.enabled in config.json)');
+      else {
+        ok(`fable switch enabled (pause at ${fc.pause}%, switch ${fc.switch && fc.switch.enabled ? 'on' : 'off'})`);
+        check('fable: StopFailure hook installed', hasBrinkHookMode(s, 'StopFailure', 'stopfail'),
+          'run: brink init (wires the StopFailure backstop for a fan-out that crosses 100% between polls)', true);
+        if (fc.poll && fc.poll.enabled) {
+          const ps = readJson(path.join(DIR, 'fable-poll.json'));
+          const okAge = ps && Number.isFinite(ps.last_ok) ? nowSec() - ps.last_ok : null;
+          const limit = Math.max(3600, ((fc.poll && fc.poll.slow_sec) || 600) * 3);
+          const detail = !ps ? 'no poll has run yet - it starts with the first tool call of a Fable session'
+            : okAge === null ? `no successful poll yet (fail_count ${ps.fail_count || 0}, last error: ${String(ps.last_error || '-').slice(0, 120)})`
+              : `last ok ${ageText(okAge)} ago (fail_count ${ps.fail_count || 0}, last error: ${String(ps.last_error || '-').slice(0, 120)})`;
+          check('fable: last usage poll ok and recent', okAge !== null && okAge <= limit, detail, true);
+        }
+        let f = null; try { f = fm.readFable(DIR); } catch {}
+        if (f && Number.isFinite(Number(f.pct))) info(`fable.json: ${f.pct}% (${f.source || '?'}, ${ageText(nowSec() - Number(f.fetched_at))} old)`);
+      }
+    }
   }
 
   // 5. live notification (real toast on Windows) — the step unit tests can never prove
@@ -463,6 +533,104 @@ function cancel() {
   console.log('Cancel requested - a pending auto-revive inside its cancel window will be aborted (single-use).');
 }
 
+// ---- fable: the Fable switch at a glance (1.4.0). Read-only: prints, never writes,
+// never polls, never spawns. ----
+function fableStatus() {
+  const { fm, err } = loadFableModule();
+  if (!fm) {
+    console.error('brink fable: the Fable module failed to load - ' + String((err && err.message) || err));
+    process.exit(1);
+  }
+  const { decideFable } = require('./core/thresholds');
+  const cfgPath = path.join(DIR, 'config.json');
+  const fc = fm.fableCfg(readJson(cfgPath) || {});
+  const now = nowSec();
+  console.log(`brink fable - ${fc.enabled ? 'ENABLED' : `disabled (opt-in: set "fable": { "enabled": true } in ${cfgPath})`}`);
+  console.log('config (merged with defaults):');
+  console.log(JSON.stringify(fc, null, 2).split('\n').map((l) => '  ' + l).join('\n'));
+
+  console.log('\nreading:');
+  let f = null; try { f = fm.readFable(DIR); } catch {}
+  if (f && Number.isFinite(Number(f.pct))) {
+    console.log(`  fable.json: ${f.pct}% (source ${f.source || '?'}), fetched ${ageText(now - Number(f.fetched_at))} ago, resets ${isoOf(f.resets_at)}`);
+  } else console.log('  fable.json: no reading yet');
+  let fresh = null; try { fresh = fm.readFreshFable(DIR, fc, now); } catch {}
+  if (fresh) {
+    const d = decideFable(fresh, fc, now);
+    console.log(`  gate input: ${fresh.pct}% from ${fresh.source || '?'} (${ageText(now - Number(fresh.fetched_at))} old) -> ${d.action}${d.threshold != null ? ` (threshold ${d.threshold}%)` : ''}`);
+  } else console.log(`  gate input: none fresher than max_age_sec (${fc.max_age_sec}s) -> the gate allows`);
+
+  console.log('\npoll:');
+  if (!fc.poll || !fc.poll.enabled) console.log('  disabled (fable.poll.enabled = false)');
+  const ps = readJson(path.join(DIR, 'fable-poll.json'));
+  if (ps) {
+    console.log(`  last attempt ${Number.isFinite(ps.last_attempt) ? ageText(now - ps.last_attempt) + ' ago' : 'never'}, ` +
+      `last ok ${Number.isFinite(ps.last_ok) ? ageText(now - ps.last_ok) + ' ago' : 'never'}, fail_count ${ps.fail_count || 0}` +
+      `${ps.last_error ? `, last error: ${String(ps.last_error).slice(0, 160)}` : ''}`);
+  } else console.log('  no poll has run yet (one starts with the first tool call of a Fable session)');
+  try {
+    const lockAge = (Date.now() - fs.statSync(path.join(DIR, 'fable-poll.lock')).mtimeMs) / 1000;
+    console.log(`  a poll is running (lock ${ageText(lockAge)} old)`);
+  } catch {}
+  try {
+    const iv = fm.pollInterval(fresh ? fresh.pct : (f ? Number(f.pct) : null), fc);
+    if (Number.isFinite(iv)) console.log(`  cadence at this level: every ${iv}s`);
+  } catch {}
+
+  let entries = [];
+  try { entries = fs.readdirSync(DIR); } catch {}
+  console.log('\nsessions on Fable (last model the sensor saw per session):');
+  let nFable = 0;
+  for (const name of entries) {
+    const m = /^model_(.+)$/.exec(name);
+    if (!m) continue;
+    let model = null; try { model = fm.readSessionModel(DIR, m[1]); } catch {}
+    if (!fm.isFableModel(model)) continue;
+    nFable++;
+    let age = null; try { age = (Date.now() - fs.statSync(path.join(DIR, name)).mtimeMs) / 1000; } catch {}
+    console.log(`  ${m[1]}  ${model}  (recorded ${ageText(age)} ago)`);
+  }
+  if (!nFable) console.log('  none');
+
+  console.log('\nswitches:');
+  let nSw = 0;
+  for (const name of entries) {
+    const m = /^fableswitch_(.+)\.json$/.exec(name);
+    if (!m) continue;
+    nSw++;
+    const c = readJson(path.join(DIR, name)) || {};
+    const started = entries.includes(`fableswitched_${m[1]}`);
+    console.log(`  PENDING  ${m[1]}  trigger ${c.trigger || '?'}, pid ${c.pid || '?'}, created ${Number.isFinite(c.created) ? ageText(now - c.created) + ' ago' : '?'}` +
+      `${started ? ', actor running' : ', actor not started yet'}`);
+  }
+  for (const name of entries) {
+    const m = /^fableswitched_(.+)$/.exec(name);
+    if (!m || entries.includes(`fableswitch_${m[1]}.json`)) continue;
+    nSw++;
+    let age = null; try { age = (Date.now() - fs.statSync(path.join(DIR, name)).mtimeMs) / 1000; } catch {}
+    console.log(`  DONE     ${m[1]}  actor ran ${ageText(age)} ago (never re-runs for this session)`);
+  }
+  if (!nSw) console.log('  none');
+  // Actor logs live in the per-session dir next to HANDOFF.md: <DIR>/<slug>/<sid>/fable-switch.log
+  const logs = [];
+  for (const slug of entries) {
+    let sids = [];
+    try { if (fs.statSync(path.join(DIR, slug)).isDirectory()) sids = fs.readdirSync(path.join(DIR, slug)); } catch {}
+    for (const sid of sids) {
+      const lp = path.join(DIR, slug, sid, 'fable-switch.log');
+      try { logs.push({ lp, sid, mtimeMs: fs.statSync(lp).mtimeMs }); } catch {}
+    }
+  }
+  if (logs.length) {
+    console.log('\nactor logs (newest first):');
+    for (const l of logs.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 5)) {
+      let last = '';
+      try { last = fs.readFileSync(l.lp, 'utf8').replace(/^﻿/, '').split(/\r?\n/).filter(Boolean).pop() || ''; } catch {}
+      console.log(`  ${l.lp}\n    last: ${last.slice(0, 200)}`);
+    }
+  }
+}
+
 function version() { return (readJson(path.join(SRC, '..', 'package.json')) || {}).version || '?'; }
 
 function help() {
@@ -476,7 +644,8 @@ function help() {
   brink watchdog on [--mode auto|ask] | off | status revive-after-kill daemon (win32)
   brink revive [<session-id>]                        revive the newest dead mid-work session now
   brink cancel                                       abort a pending auto-revive (cancel window)
+  brink fable                                        Fable switch status: reading, poll, sessions, switches
   brink version`);
 }
 
-({ init, off, on, release, uninstall, doctor, handoff, watchdog, revive, cancel, version: () => console.log(version()), '--version': () => console.log(version()), help }[cmd] || (() => { console.error(`unknown command: ${cmd}`); help(); process.exit(1); }))();
+({ init, off, on, release, uninstall, doctor, handoff, watchdog, revive, cancel, fable: fableStatus, version: () => console.log(version()), '--version': () => console.log(version()), help }[cmd] || (() => { console.error(`unknown command: ${cmd}`); help(); process.exit(1); }))();

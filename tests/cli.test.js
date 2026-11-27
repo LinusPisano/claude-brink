@@ -16,7 +16,9 @@ const corePaths = require('../src/core/paths');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'brink-cli-'));
 const bd = path.join(dir, 'brink');
 const sp = path.join(dir, 'settings.json');
-const env = { ...process.env, BRINK_DIR: bd, BRINK_SILENT: '1' };
+// BRINK_NO_SCHEDULE: `uninstall` below would otherwise unregister the REAL BrinkWatchdog and
+// every BrinkResume_* task on the test machine (found 2026-11-27: each suite run wiped them).
+const env = { ...process.env, BRINK_DIR: bd, BRINK_SILENT: '1', BRINK_NO_SCHEDULE: '1' };
 const run = (args, opts = {}) => execFileSync('node', [cli, ...args], { encoding: 'utf8', env, ...opts });
 // Non-throwing variant: captures stdout + exit code even on a non-zero exit, so a
 // command that legitimately exits 1 (e.g. `doctor` on a broken/failed check) produces

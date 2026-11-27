@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Brink core driver. Usage: node brink.js <claude|codex> <warn|pause|busy|idle|end>
+// Brink core driver. Usage: node brink.js <claude|codex> <warn|pause|busy|idle|end|stopfail>
 // Reads usage via the adapter, decides via the shared threshold engine, then:
 //   warn  -> fires a debounced notification (once per window/band/reset-block)
 //   pause -> Brink WRITES HANDOFF.md itself, then emits the adapter's native deny with a
@@ -7,14 +7,26 @@
 //   busy/idle/end -> watchdog busy-marker upkeep (opt-in, config watchdog.mode; see
 //            core/watchdog.js for the lifecycle). These run BEFORE the usage read —
 //            marker upkeep must work even when the sensor has no data yet.
+//   stopfail -> StopFailure hook (Fable switch backstop, 1.4.0): a turn that died on
+//            "You've hit your Fable limit" records Fable at 100% and lines up the
+//            model switch. Never outputs a decision, always exits 0.
+// Fable switch (1.4.0, opt-in via config fable.enabled): on the pause path, AFTER the
+// shared 5h/7d decision, a session running on Fable is also judged against the Fable
+// weekly bucket (fable.json, core/fable.js). At the pause threshold it is denied with a
+// handoff like any pause, but instead of waiting for a reset a detached actor
+// (src/fable-switch.js) switches the SAME session to Opus once the turn has ended.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
-const { decide, projectionCfg, projectedDecision, stalenessCfg, stalenessCheck } = require('./core/thresholds');
+const { stalenessCfg, stalenessCheck, decideFable } = require('./core/thresholds');
 const { readHistory } = require('./core/sensor-record');
+// The shared 5h/7d verdict (thresholds merge, stale-window drop, decide + projection) is
+// one helper since the 1.4.0 review: the StopFailure backstop and the switch actor must
+// apply F9 (shared windows always win) exactly the way this pause path does.
+const { dropStaleWindows, sharedDecision, sharedWindowsPause } = require('./core/shared-windows');
 const { writeHandoff } = require('./core/handoff');
-const { shouldArm, armArgs, chainAllowed, pauseReason, resumeCfg } = require('./core/resume');
+const { shouldArm, armArgs, chainAllowed, pauseReason, resumeCfg, fableReason } = require('./core/resume');
 const { serializeCtx } = require('./core/target');
 const paths = require('./core/paths');
 const { resolveClaudeExe } = require('./core/claude-exe');
@@ -23,11 +35,14 @@ const { watchdogCfg, busyMarkerPath } = require('./core/watchdog');
 const DIR = process.env.BRINK_DIR || path.join(os.homedir(), '.claude', 'brink');
 const HATCH = path.join(DIR, 'DISABLED');
 const FLAG_TTL_MS = 14 * 24 * 3600 * 1000; // GC debounce/armed flags older than 14 days
-
-const DEFAULT_CFG = {
-  five_hour: { warn: [75, 85], pause: Number(process.env.BRINK_PAUSE || 93) },
-  seven_day: { warn: [80, 90], pause: Number(process.env.BRINK_WEEKLY_PAUSE || 95) },
-};
+// fableswitch_<sid>.json / fableswitched_<sid>: one switch per session, ever. A weekly
+// bucket's horizon is 7 days, so 8 days outlives any session that could still care.
+const FABLE_SWITCH_TTL_MS = 8 * 24 * 3600 * 1000;
+const FABLE_ACTOR = path.join(__dirname, 'fable-switch.js');
+// BRINK_TEST_PLATFORM: test-only override (same seam install.js / notify.js honour) so
+// the Fable-switch path — Windows-only, like every injection path — can be asserted on
+// the macOS/Linux CI runners too. Only the Fable code below reads it.
+const FABLE_PLATFORM = process.env.BRINK_TEST_PLATFORM || os.platform();
 
 function loadRawCfg() {
   try {
@@ -35,20 +50,7 @@ function loadRawCfg() {
     return JSON.parse(raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw);
   } catch { return {}; }
 }
-// Deep-merge per window so a partial override ({five_hour:{pause:97}}) cannot
-// silently drop the warn bands or the other window's pause (review finding).
-function mergeThresholds(user) {
-  const out = {};
-  for (const w of ['five_hour', 'seven_day']) {
-    const d = DEFAULT_CFG[w];
-    const u = (user && typeof user[w] === 'object' && user[w]) || {};
-    out[w] = {
-      warn: Array.isArray(u.warn) && u.warn.every((n) => typeof n === 'number') ? u.warn : d.warn,
-      pause: typeof u.pause === 'number' ? u.pause : d.pause,
-    };
-  }
-  return out;
-}
+// DEFAULT_CFG / mergeThresholds / dropStaleWindows live in core/shared-windows.js.
 function loadAdapter(name) {
   if (name === 'claude') return require('./adapters/claude');
   if (name === 'codex') return require('./adapters/codex');
@@ -89,21 +91,11 @@ function resetText(epoch) {
     ? d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
     : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
-// A window whose resets_at is in the past has ROLLED — its stored pct is stale.
-// Without this gate a resumed headless session (no statusline running yet) reads
-// the pre-pause 99% and denies its own first tool call (review finding: the
-// Phase 7 resume would self-block). 60s slack absorbs clock skew.
-function dropStaleWindows(usage) {
-  const now = Math.floor(Date.now() / 1000);
-  if (typeof usage.five_reset === 'number' && usage.five_reset < now - 60) usage.five_pct = null;
-  if (typeof usage.week_reset === 'number' && usage.week_reset < now - 60) usage.week_pct = null;
-  return usage;
-}
 // A subdir only counts as a Brink session dir (core/paths.sessionDir) if it holds
 // at least one of the artifacts that module actually writes there. This is the
 // entire safety net against ever deleting something we didn't create ourselves —
 // any other directory a user or another tool drops under DIR is left untouched.
-const SESSION_DIR_MARKERS = new Set(['HANDOFF.md', '.claude-resume.log', 'resume-ctx.json', '.claude-watchdog.log']);
+const SESSION_DIR_MARKERS = new Set(['HANDOFF.md', '.claude-resume.log', 'resume-ctx.json', '.claude-watchdog.log', 'fable-switch.log']);
 
 // Pre-launch hardening Task 5: session dirs (DIR/<project-slug>/<sid>/) are the new
 // nested home for HANDOFF.md/.claude-resume.log/resume-ctx.json (core/paths.js) and
@@ -168,24 +160,313 @@ function gcFlags() {
       // released_<sid> (per-session release hatch, report 2026-07-31): sessions are
       // ephemeral, so a released sid stops mattering when the session dies — the TTL
       // sweep is its natural end of life.
-      if (!/^(notified|armed|chain|busy|stale|released)_/.test(f) && !/^resume-ctx-/.test(f)) continue;
+      // Fable switch (1.4.0): model_<sid> (last known model per session, rewritten by
+      // the sensor only when it changes — 14 days like the rest), fableswitch_<sid>.json
+      // (switch context; the actor deletes it, the sweep only catches strays) and
+      // fableswitched_<sid> (the once-per-session guard) on the shorter weekly-horizon
+      // TTL. notified_fable_* toast flags are already covered by notified_.
+      if (!/^(notified|armed|chain|busy|stale|released|model|fableswitch|fableswitched)_/.test(f) && !/^resume-ctx-/.test(f)) continue;
       const p = path.join(DIR, f);
-      try { if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p); } catch {}
+      const ttlCutoff = /^fableswitch(ed)?_/.test(f) ? Date.now() - FABLE_SWITCH_TTL_MS : cutoff;
+      try { if (fs.statSync(p).mtimeMs < ttlCutoff) fs.unlinkSync(p); } catch {}
     }
     gcSessionDirs(cutoff);
   } catch {}
 }
 // Only the pause path needs the hook payload (transcript_path/cwd). Read stdin lazily.
+// Memoized (1.4.0): the Fable gate and the pause branch may both ask for the payload in
+// one run, and stdin can only be consumed once — a second listener would sit out the
+// 800 ms fallback and come back empty. Non-object JSON (`null`, a bare number) is
+// coerced to {} so no caller can trip over `hook.session_id` on a malformed payload.
+let stdinOnce = null;
 function readStdin() {
-  return new Promise((resolve) => {
+  if (stdinOnce) return stdinOnce;
+  stdinOnce = new Promise((resolve) => {
     if (process.stdin.isTTY) return resolve({});
     let s = ''; let done = false;
-    const fin = () => { if (done) return; done = true; try { resolve(JSON.parse(s || '{}')); } catch { resolve({}); } };
+    const fin = () => {
+      if (done) return; done = true;
+      try { const v = JSON.parse(s || '{}'); resolve(v && typeof v === 'object' ? v : {}); } catch { resolve({}); }
+    };
     process.stdin.on('data', (d) => { s += d; });
     process.stdin.on('end', fin);
     process.stdin.on('error', () => resolve({}));
     setTimeout(fin, 800); // fallback so a hook never hangs waiting on stdin
   });
+  return stdinOnce;
+}
+
+// Report 2026-07-31 defect 3 / code review 2026-08-05 finding 8 (full rationale at the
+// call site in main()): the read-only slice of the brink CLI may pass a paused gate.
+// Shared by the usage pause and the Fable pause so both hold exactly the same line.
+const SAFE_BRINK_SUBCOMMANDS = new Set(['doctor', 'version', 'help', '--version', '--help', '-v', '-h']);
+function isSafeBrinkCall(hook) {
+  try {
+    const toolCmd = String((hook && hook.tool_input && hook.tool_input.command) || '');
+    const shellTool = hook && (hook.tool_name === 'Bash' || hook.tool_name === 'PowerShell');
+    if (shellTool && /^[ \t]*brink(\.cmd)?([ \t]+[\w.:\\/-]+)*[ \t]*$/.test(toolCmd)) {
+      const parts = toolCmd.trim().split(/[ \t]+/);
+      const sub = (parts[1] || '').toLowerCase(); // '' = bare `brink`, which prints help
+      if (sub === '' || SAFE_BRINK_SUBCOMMANDS.has(sub)) return true;
+    }
+  } catch { /* whitelist is best-effort; fall through to the normal deny */ }
+  return false;
+}
+
+// ---- Fable switch (1.4.0) --------------------------------------------------------
+// core/fable.js owns the Fable data (fable.json, the tokenless poll, the per-session
+// model record); src/fable-switch.js owns the typing. This file only decides and lines
+// the switch up. Everything here FAILS OPEN: a missing/broken fable module, a corrupt
+// file, any throw — the tool call is allowed, never blocked on a Fable-code bug.
+function loadFable() {
+  try { return require('./core/fable'); } catch { return null; }
+}
+function fableFiles(sid) {
+  const s = paths.sanitizeSid(sid);
+  return { ctx: path.join(DIR, `fableswitch_${s}.json`), done: path.join(DIR, `fableswitched_${s}`) };
+}
+// Toast debounce for the Fable path: true exactly once per flag name (O_EXCL create, so
+// a subagent fan-out hitting the gate in parallel still toasts once).
+function firstTime(name) {
+  try {
+    fs.mkdirSync(DIR, { recursive: true });
+    fs.writeFileSync(path.join(DIR, String(name).replace(/[^\w.-]/g, '_')), '', { flag: 'wx' });
+    return true;
+  } catch { return false; }
+}
+// The persistent claude process this hook belongs to: the busy marker already holds it
+// (written at UserPromptSubmit when the watchdog is on); otherwise resolve the ancestry
+// the same way markTurn()/the resume-ctx path do. BRINK_DETECT_OVERRIDE is the same
+// test-only seam the resume-ctx path honours.
+function resolveSessionTarget(sid) {
+  try {
+    const raw = fs.readFileSync(busyMarkerPath(DIR, sid), 'utf8');
+    const m = JSON.parse(raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw);
+    if (m && m.pid) return { pid: m.pid, start_time: m.start_time || null };
+  } catch {}
+  let tgt = null;
+  if (process.env.BRINK_DETECT_OVERRIDE) {
+    try { tgt = JSON.parse(process.env.BRINK_DETECT_OVERRIDE); } catch {}
+  } else if (os.platform() === 'win32') {
+    const det = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+      path.join(__dirname, 'detect-terminal.ps1'), '-HookPid', String(process.pid)],
+      { encoding: 'utf8', timeout: 15000, windowsHide: true });
+    try { tgt = JSON.parse((det.stdout || '').trim()); } catch {}
+  }
+  if (!tgt || !tgt.SessionPid) return null;
+  return {
+    pid: tgt.SessionPid,
+    start_time: tgt.SessionStartTime || null,
+    terminal: tgt.Terminal || null,
+    injectable: typeof tgt.Injectable === 'boolean' ? tgt.Injectable : null,
+  };
+}
+// Detached NODE child, the notify() pattern — the one proven way to outlive the hook
+// (a detached PowerShell dies at startup). The actor logs to its own file, so no stdio.
+function spawnFableActor(sid) {
+  if (process.env.BRINK_FABLE_NO_ACTOR === '1') return; // test seam: never type into anything
+  try {
+    const c = spawn(process.execPath, [FABLE_ACTOR, '--dir', DIR, '--sid', String(sid)],
+      { detached: true, stdio: 'ignore', windowsHide: true });
+    c.on('error', () => {});
+    c.unref();
+  } catch {}
+}
+// fableswitched_<sid> + fableswitch_<sid>.json both present = the actor claimed the
+// switch and has not finished. Normally the actor consumes the context in its finally;
+// if it was killed mid-wait (reboot, Task Manager) both files stay, and without this
+// check every later deny would keep promising a switch nobody is running until the
+// 8-day sweep. The once-flag carries {actor_pid, started}: a dead actor pid, or a run
+// older than the longest legitimate one (idle wait + verify + slack), is not pending.
+// Unreadable/empty flag = trust it while young (mtime), same age bound.
+function actorStillPending(doneFile, fc) {
+  try {
+    const sw = (fc && fc.switch) || {};
+    const maxSec = (Number.isFinite(sw.idle_wait_sec) ? sw.idle_wait_sec : 600) + 600;
+    let flag = null;
+    try { flag = JSON.parse(fs.readFileSync(doneFile, 'utf8')); } catch {}
+    if (flag && typeof flag === 'object' && flag.finished) return false;
+    const started = flag && Number.isFinite(flag.started) ? flag.started * 1000 : fs.statSync(doneFile).mtimeMs;
+    if (Date.now() - started > maxSec * 1000) return false;
+    if (flag && Number.isInteger(flag.actor_pid) && flag.actor_pid > 0) {
+      try { process.kill(flag.actor_pid, 0); } catch (e) { if (!e || e.code !== 'EPERM') return false; }
+    }
+    return true;
+  } catch { return true; }
+}
+// Line up the switch for one session. Returns true when a switch is REALLY pending
+// (context written / actor started) — the deny reason promises it only then.
+// Never twice per session: fableswitched_<sid> is the actor's own once-flag (it creates
+// it O_EXCL the moment it starts), and the context file is created O_EXCL here, so N
+// parallel gate runs in a fan-out produce one context and one actor.
+function startFableSwitch({ fc, sid, hook, cwd, handoff, trigger, pct }) {
+  try {
+    const { ctx, done } = fableFiles(sid);
+    const ctxExists = fs.existsSync(ctx);
+    // The actor ran (or is running): still pending only while its context lives —
+    // context gone + still on Fable means the switch did not take.
+    if (fs.existsSync(done)) return ctxExists && actorStillPending(done, fc);
+    if (ctxExists) {
+      // Written, but no actor has claimed it (spawn failed, or it died before its
+      // once-guard). Re-kick at most once a minute; the actor's guard keeps it to one run.
+      try {
+        if (Date.now() - fs.statSync(ctx).mtimeMs > 60000) {
+          const t = new Date(); fs.utimesSync(ctx, t, t);
+          spawnFableActor(sid);
+        }
+      } catch {}
+      return true;
+    }
+    const sw = (fc && fc.switch) || {};
+    if (sw.enabled === false || FABLE_PLATFORM !== 'win32') return false; // injection is win32-only
+    if (process.env.BRINK_FABLE_NO_ACTOR !== '1' && !fs.existsSync(FABLE_ACTOR)) return false;
+    const tgt = resolveSessionTarget(sid);
+    if (!tgt || !tgt.pid) return false;  // no pid = nothing to type into
+    if (tgt.injectable === false) return false; // proven non-injectable terminal: manual it is
+    const rec = {
+      sid, pid: tgt.pid, start_time: tgt.start_time || null,
+      transcript_path: (hook && hook.transcript_path) || '', cwd, handoff: handoff || '',
+      created: Math.floor(Date.now() / 1000), trigger,
+      // The Fable level that triggered the pause. The actor's toast reports this, not a
+      // later fable.json read: at >= 95% the poller refreshes every 60 s and may already
+      // have overwritten the reading by the time the switch finishes (live test 2026-11-27).
+      ...(typeof pct === 'number' ? { pct } : {}),
+      ...(tgt.terminal ? { terminal: tgt.terminal } : {}),
+    };
+    fs.mkdirSync(DIR, { recursive: true });
+    // Plain UTF-8 JSON, no BOM: the only reader is the Node actor.
+    try { fs.writeFileSync(ctx, JSON.stringify(rec), { flag: 'wx' }); }
+    catch { return fs.existsSync(ctx); } // lost the race to a parallel gate run: it owns the switch
+    spawnFableActor(sid);
+    return true;
+  } catch { return false; }
+}
+function writeFableHandoff(hook, cwd, sid, fd) {
+  try {
+    const outPath = path.join(paths.sessionDir(DIR, cwd, sid), 'HANDOFF.md');
+    return writeHandoff({ transcriptPath: hook && hook.transcript_path, outPath, pct: fd.pct, window: 'Fable weekly',
+      resetText: resetText(fd.resets_at), isGit: fs.existsSync(path.join(cwd, '.git')) }) || '';
+  } catch { return ''; }
+}
+
+// Pause-path Fable gate. Runs only when the shared-window decision did NOT pause (F9:
+// 5h/7d always win — switching to Opus would only hit the same shared wall). Returns
+// normally to allow; on a Fable pause it writes the deny and exits.
+async function fableGate(adapterName, adapter, rawCfg) {
+  if (adapterName !== 'claude') return; // Fable is a Claude Code model
+  try {
+    const fable = loadFable();
+    if (!fable) return;
+    const fc = fable.fableCfg(rawCfg || {});
+    if (!fc || fc.enabled !== true) return; // opt-in: the default path costs nothing extra
+    const hook = await readStdin();
+    const sid = hook.session_id;
+    if (!sid) return; // never guess the session (multi-window rule, same as the pause)
+    // PreToolUse stdin carries no model: the sensor records it per session from the
+    // statusline payload. Unknown model = not provably Fable = allow.
+    if (!fable.isFableModel(fable.readSessionModel(DIR, sid))) return;
+    // The gate also runs on subagent tool calls, so this keeps the poll alive through a
+    // fan-out even while the main session (and its statusline) sits idle.
+    try { fable.maybeSpawnPoll(DIR, fc); } catch {}
+    const now = Math.floor(Date.now() / 1000);
+    const fd = decideFable(fable.readFreshFable(DIR, fc, now), fc, now);
+    if (fd.action === 'allow') return;
+    gcFlags();
+    const rkey = fd.resets_at || 'na';
+    const pct = Math.round(fd.pct);
+    if (fd.action === 'warn') {
+      if (firstTime(`notified_fable_warn_${fd.threshold}_${rkey}`)) notify(`Brink: Fable weekly usage at ${pct}%`);
+      return;
+    }
+    // pause
+    if (fs.existsSync(path.join(DIR, 'released_' + paths.sanitizeSid(sid)))) return; // per-session hatch
+    if (isSafeBrinkCall(hook)) return;
+    const cwd = process.env.CLAUDE_PROJECT_DIR || hook.cwd || process.cwd();
+    const handoff = writeFableHandoff(hook, cwd, sid, fd);
+    const switching = startFableSwitch({ fc, sid, hook, cwd, handoff, trigger: 'pause', pct: fd.pct });
+    // No BrinkResume arming here, on purpose: a Fable pause does not wait for a reset.
+    if (firstTime(`notified_fable_pause_${rkey}`)) notify(switching
+      ? `Brink: Fable weekly at ${pct}% - paused; switching the session to ${(fc.switch && fc.switch.model) || 'opus'} when the turn ends`
+      : `Brink: Fable weekly at ${pct}% - paused; run /model opus in the session (or brink release)`);
+    const reason = fableReason({ pct: fd.pct, threshold: fd.threshold, file: handoff, switching, sid, target: fc.switch });
+    const out = adapter.denyOutput(reason);
+    if (out.stdout) process.stdout.write(out.stdout);
+    if (out.stderr) process.stderr.write(out.stderr);
+    process.exit(out.exitCode || 0);
+  } catch { /* fail OPEN: a Fable-code bug must never block a tool call */ }
+}
+
+// StopFailure backstop. Between two polls a heavy fan-out can cross 100%, and then
+// Claude Code ends the turn itself with an API error row ("You've hit your Fable
+// limit"). That IS the hard evidence: record Fable at 100% (account-wide, so other
+// Fable sessions pause on their next tool call) and line up the switch for this one.
+// Output and exit code are ignored by Claude Code; this never prints a decision.
+// The API error row's own wording — "You've hit your Fable limit - resets ..." — at the
+// START of a line of last_assistant_message / error_details (or of a string inside an
+// error_details object). Review finding: a bare /Fable limit/ substring anywhere also
+// matched model-written prose ("I added a check for the Fable limit"), and one such
+// match records Fable at 100% for the whole account.
+const FABLE_LIMIT_ROW = /^[\s"'`*>:-]*(?:api error:\s*)?(?:you(?:'|’)?ve|you have) hit your fable limit/im;
+function payloadStrings(v, depth = 0) {
+  if (typeof v === 'string') return [v];
+  if (!v || typeof v !== 'object' || depth > 3) return [];
+  const out = [];
+  for (const x of Object.values(v)) out.push(...payloadStrings(x, depth + 1));
+  return out;
+}
+function isFableLimitRow(hook) {
+  return payloadStrings(hook.last_assistant_message).concat(payloadStrings(hook.error_details))
+    .some((t) => FABLE_LIMIT_ROW.test(t));
+}
+async function stopFailure(adapterName) {
+  if (adapterName !== 'claude') return;
+  const fable = loadFable();
+  if (!fable) return;
+  const rawCfg = loadRawCfg();
+  const fc = fable.fableCfg(rawCfg);
+  if (!fc || fc.enabled !== true) return;
+  const hook = await readStdin();
+  if (hook.error !== 'rate_limit') return;
+  if (!isFableLimitRow(hook)) return;
+  const sid = hook.session_id;
+  if (!sid) return; // never guess the session
+  // Only a session PROVABLY on Fable can have hit the Fable limit (review finding: the
+  // gate already required this; without it a non-Fable session's 5h rate_limit plus a
+  // matching text would record Fable at 100% account-wide and type the switch into an
+  // Opus session). Unknown model = not provably Fable = hands off.
+  if (!fable.isFableModel(fable.readSessionModel(DIR, sid))) return;
+  const now = Math.floor(Date.now() / 1000);
+  let resets = null;
+  try {
+    const prev = fable.readFable(DIR);
+    if (prev && Number.isFinite(prev.resets_at) && prev.resets_at > now) resets = prev.resets_at; // keep a known reset
+  } catch {}
+  try { fable.writeFable(DIR, { pct: 100, resets_at: resets, fetched_at: now, source: 'stopfailure' }); } catch {}
+  const sw = fc.switch || {};
+  if (sw.enabled === false) return;
+  // F9: the shared 5h/7d windows always win — the same verdict the PreToolUse gate
+  // reaches (core/shared-windows.js). A fan-out can push Fable AND 5h past their limits
+  // in one turn; switching to Opus then would start a full-context xhigh turn into the
+  // wall the 5h pause exists to hold. Fable 100% is still recorded above (account-wide
+  // evidence); recovery is left to the normal pause/resume, and the user is told.
+  const shared = sharedWindowsPause(DIR, rawCfg, now);
+  if (shared) {
+    if (firstTime(`notified_fable_sharedwin_${paths.sanitizeSid(sid)}_${shared.reset || 'na'}`)) {
+      notify(`Brink: Fable limit hit, but the shared ${shared.window} window is at ${Math.round(shared.pct)}% - not switching to Opus; continue after the ${shared.window} reset`);
+    }
+    return;
+  }
+  if (fs.existsSync(path.join(DIR, 'released_' + paths.sanitizeSid(sid)))) return; // released = hands off
+  const { ctx, done } = fableFiles(sid);
+  if (fs.existsSync(done) || fs.existsSync(ctx)) return; // switched / switching already: never twice
+  const cwd = process.env.CLAUDE_PROJECT_DIR || hook.cwd || process.cwd();
+  const handoff = writeFableHandoff(hook, cwd, sid, { pct: 100, resets_at: resets });
+  if (startFableSwitch({ fc, sid, hook, cwd, handoff, trigger: 'stopfailure', pct: 100 })) {
+    // StopFailure fires INSTEAD of Stop, so the busy marker written at UserPromptSubmit
+    // would never be cleared — and "marker absent" is the actor's turn-ended signal. The
+    // turn did end, so clear it here (after the pid was read from it above).
+    try { fs.unlinkSync(busyMarkerPath(DIR, sid)); } catch {}
+  }
 }
 
 // Watchdog busy-marker upkeep (see core/watchdog.js for the lifecycle contract).
@@ -279,26 +560,28 @@ async function main() {
     try { await markTurn(mode); } catch { /* marker upkeep must never break a session */ }
     process.exit(0);
   }
+  // StopFailure (Fable switch backstop): before the usage read for the same reason —
+  // it acts on the hook payload, not on state.json. Output is ignored; always exit 0.
+  if (mode === 'stopfail') {
+    try { await stopFailure(adapterName); } catch { /* never break a session */ }
+    process.exit(0);
+  }
   const usage = adapter.readUsage();
-  if (!usage) process.exit(0);                          // no data => never act blind
+  if (!usage) {
+    // No shared-window data => never act blind on 5h/7d. The Fable gate has its own
+    // source (fable.json), so it still gets its say on the pause path.
+    if (mode === 'pause') await fableGate(adapterName, adapter, loadRawCfg());
+    process.exit(0);
+  }
   dropStaleWindows(usage);
 
   const rawCfg = loadRawCfg();
-  const cfg = mergeThresholds(rawCfg.thresholds);
-  let d = decide(usage, cfg);
-  if (d.action !== 'pause' && mode === 'pause') {
-    // Burn-rate projection (burn-in F1): below the pause threshold (allow OR warn
-    // band — the projection headroom always overlaps the warn bands) but climbing
-    // fast toward it -> pause pre-emptively, before a long tool call can blow
-    // through it mid-flight (where no check runs and no pause is possible).
-    try {
-      const proj = projectionCfg(rawCfg);
-      if (proj.enabled) {
-        const p = projectedDecision(usage, readHistory(DIR, 80), cfg, proj, Math.floor(Date.now() / 1000));
-        if (p) d = p;
-      }
-    } catch { /* projection is an enhancement — never let it break the gate */ }
-  }
+  // decide(), then — on the pause path only — the burn-rate projection (burn-in F1):
+  // below the pause threshold (allow OR warn band — the projection headroom always
+  // overlaps the warn bands) but climbing fast toward it -> pause pre-emptively, before
+  // a long tool call can blow through it mid-flight (where no check runs and no pause
+  // is possible). core/shared-windows.js; projection errors never break the verdict.
+  const d = sharedDecision(usage, rawCfg, mode === 'pause' ? () => readHistory(DIR, 80) : null, Math.floor(Date.now() / 1000));
   // Staleness guard — MUST run before the allow-exit below. A frozen state.json almost
   // always reads LOW, so `d.action` is `allow` in exactly the case this guard exists
   // for; putting it after the exit would make it dead code (the same shape as the
@@ -316,6 +599,12 @@ async function main() {
       }
     }
   } catch { /* advisory only — never let the guard break the gate */ }
+
+  // Fable weekly gate (1.4.0, opt-in) — strictly AFTER the shared-window decision and
+  // the projection: when 5h/7d already pause, that ordinary wait-for-reset pause below
+  // wins and no Fable switch is lined up (F9 — Opus draws on the same shared windows).
+  // Returns normally unless it denied; fails open on any error.
+  if (mode === 'pause' && d.action !== 'pause') await fableGate(adapterName, adapter, rawCfg);
 
   if (d.action === 'allow') process.exit(0);
 
@@ -361,16 +650,8 @@ async function main() {
     // gives this session's handoff path.
     // What remains is exactly what the original defect needed: the agent can discover its
     // options (`brink --help`) and diagnose (`brink doctor`) without being able to act.
-    const SAFE_BRINK_SUBCOMMANDS = new Set(['doctor', 'version', 'help', '--version', '--help', '-v', '-h']);
-    try {
-      const toolCmd = String((hook.tool_input && hook.tool_input.command) || '');
-      const shellTool = hook.tool_name === 'Bash' || hook.tool_name === 'PowerShell';
-      if (shellTool && /^[ \t]*brink(\.cmd)?([ \t]+[\w.:\\/-]+)*[ \t]*$/.test(toolCmd)) {
-        const parts = toolCmd.trim().split(/[ \t]+/);
-        const sub = (parts[1] || '').toLowerCase(); // '' = bare `brink`, which prints help
-        if (sub === '' || SAFE_BRINK_SUBCOMMANDS.has(sub)) process.exit(0);
-      }
-    } catch { /* whitelist is best-effort; fall through to the normal deny */ }
+    // (The check itself lives in isSafeBrinkCall() above — the Fable pause shares it.)
+    if (isSafeBrinkCall(hook)) process.exit(0);
 
     // Prefer the hook's own session_id — the shared state.json may hold another
     // concurrent session's id (multi-window finding). Computed BEFORE the handoff

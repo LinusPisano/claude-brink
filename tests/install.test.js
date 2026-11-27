@@ -110,7 +110,9 @@ fs.rmSync(noBrinkDir, { recursive: true, force: true });
 
 console.log('uninstall restores the wrapped original (via cli.js, which owns uninstall):');
 const cli = path.join(__dirname, '..', 'src', 'cli.js');
-execFileSync('node', [cli, 'uninstall', '--settings', sp4], { encoding: 'utf8' });
+// BRINK_NO_SCHEDULE: without it this uninstall unregisters the REAL BrinkWatchdog and every
+// BrinkResume_* task on the test machine (found 2026-11-27).
+execFileSync('node', [cli, 'uninstall', '--settings', sp4], { encoding: 'utf8', env: { ...process.env, BRINK_NO_SCHEDULE: '1' } });
 const s4c = JSON.parse(fs.readFileSync(sp4, 'utf8'));
 eq('original statusLine restored verbatim after uninstall', s4c.statusLine, { type: 'command', command: ORIG_STATUSLINE_CMD });
 truthy('brink hooks removed on uninstall', !/brink\.js/.test(JSON.stringify(s4c.hooks || {})));

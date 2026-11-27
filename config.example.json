@@ -42,5 +42,33 @@
     "cancel_window_seconds": 60,
     "max_revives_per_hour": 3,
     "revive_prompt": "This session was terminated unexpectedly while work was in progress. Review the recent conversation and continue the task - do not redo finished work."
+  },
+  "_fable_comment": "Opt-in Fable switch (1.4.0). When a session runs on Fable, Brink also tracks the Fable weekly limit, which the statusline does not carry: a tokenless sensor runs `claude -p /usage` in the background (zero model calls; Claude Code does its own auth) on a cadence that tightens as the meter climbs - poll.slow_sec below poll.mid_from %, mid_sec up to poll.fast_from %, fast_sec above - and falls back to Claude Code's own cached figure. warn = toast-only percentages. At `pause` the Fable session is denied like any pause (HANDOFF.md written), and on Windows - instead of waiting for a reset - the SAME session in the SAME terminal is switched once its turn ends: /model <switch.model>, /effort <switch.effort>, /effort ultracode on (when switch.ultracode), then switch.continue_prompt. Once per session, ever. Each typed command must show its own output in the session transcript before the next one goes in; the first miss stops the sequence (no continue prompt) and toasts the manual commands. The shared 5h/7d windows always win: if they are at (or projected past) their pause threshold - checked at the gate, in the StopFailure backstop and again right before the actor types - you get the normal wait-for-reset pause and no switch. /effort and /model also save your defaults (effortLevel for that model, the top-level model); restore_effort_default puts the previous saved values back afterwards, compare-and-set, with one snapshot shared by concurrent switches (the switched session keeps xhigh). Subagents already running on Fable keep Fable after the switch. max_age_sec = a Fable reading older than this is ignored (the gate allows). switch.model must be one of opus, claude-opus-5-5, sonnet, default; switch.effort one of low, medium, high, xhigh, max; continue_prompt has the same guards as resume.continue_prompt. Limits: the reading lags by up to one poll interval (60s at the fast cadence), so a heavy fan-out can cross 100% between polls - the StopFailure hook is the backstop that still lines up the switch. Claude desktop-app sessions cannot be typed into: they get the pause and a toast only.",
+  "fable": {
+    "enabled": false,
+    "warn": [90, 95],
+    "pause": 99,
+    "max_age_sec": 900,
+    "poll": {
+      "enabled": true,
+      "slow_sec": 600,
+      "mid_sec": 120,
+      "fast_sec": 60,
+      "mid_from": 80,
+      "fast_from": 95,
+      "backoff_sec": 300,
+      "timeout_sec": 45,
+      "lock_sec": 90
+    },
+    "switch": {
+      "enabled": true,
+      "model": "opus",
+      "effort": "xhigh",
+      "ultracode": true,
+      "restore_effort_default": true,
+      "idle_wait_sec": 600,
+      "step_delay_ms": 2500,
+      "continue_prompt": "Brink: the Fable weekly limit reached 99%. This session now runs Opus 5.5 at effort xhigh with ultracode on. Continue the task you were doing before the pause - do not redo finished work."
+    }
   }
 }

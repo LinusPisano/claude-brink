@@ -205,4 +205,37 @@ function stalenessCheck(usage, cfg, nowSec) {
   return { age_sec: age, max_age_sec: cfg.max_age_sec };
 }
 
-module.exports = { decide, bandFor, projectionCfg, projectedDecision, stalenessCfg, stalenessCheck, STALE_DEFAULT };
+// --- Fable weekly limit (Fable switch, 1.4.0) ---
+// The Fable weekly bucket is NOT in the statusline payload (five_hour / seven_day only
+// — those are account-wide and stay owned by decide() above). It reaches Brink via
+// fable.json (core/fable.js: a tokenless `claude -p /usage` poll, or Claude Code's own
+// cachedUsageUtilization). This is the pure verdict on one such reading.
+//
+// f:   {pct, resets_at (epoch s|null), fetched_at (epoch s), source} | null
+// cfg: the merged fable config (core/fable.js fableCfg) — uses warn[], pause, max_age_sec
+// Returns {action: 'pause'|'warn'|'allow', pct, threshold, resets_at}.
+//
+// Fails toward ALLOW on anything it cannot judge: no reading, a non-numeric pct, a
+// window that already rolled (resets_at in the past — the same stale-epoch rule as
+// brink.js dropStaleWindows), or a reading older than max_age_sec. The caller's
+// readFreshFable() already drops old readings; the age check is repeated here so a
+// caller that hands in a raw fable.json can never pause on a days-old number.
+function decideFable(f, cfg, nowSec) {
+  const allow = { action: 'allow', pct: null, threshold: null, resets_at: null };
+  if (!f || typeof f !== 'object' || !cfg || typeof cfg !== 'object') return allow;
+  const pct = Number(f.pct);
+  if (f.pct === null || f.pct === undefined || f.pct === '' || !Number.isFinite(pct)) return allow;
+  const now = Number.isFinite(nowSec) ? nowSec : Math.floor(Date.now() / 1000);
+  const resets = Number.isFinite(f.resets_at) ? f.resets_at : null;
+  if (resets !== null && resets < now - 60) return allow; // window rolled -> pct is history
+  const maxAge = Number(cfg.max_age_sec);
+  const fetched = Number(f.fetched_at);
+  if (Number.isFinite(maxAge) && maxAge > 0 && Number.isFinite(fetched) && fetched > 0 && now - fetched > maxAge) return allow;
+  const out = { pct, resets_at: resets };
+  if (typeof cfg.pause === 'number' && pct >= cfg.pause) return { action: 'pause', threshold: cfg.pause, ...out };
+  const warns = (Array.isArray(cfg.warn) ? cfg.warn : []).filter((n) => typeof n === 'number').sort((a, b) => b - a);
+  for (const w of warns) if (pct >= w) return { action: 'warn', threshold: w, ...out };
+  return { ...allow, pct, resets_at: resets };
+}
+
+module.exports = { decide, bandFor, projectionCfg, projectedDecision, stalenessCfg, stalenessCheck, STALE_DEFAULT, decideFable };

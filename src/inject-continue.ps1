@@ -7,9 +7,20 @@
 # Claude's TUI. The submit Enter must land in its own WriteConsoleInput call.
 # Base mechanism (FreeConsole -> AttachConsole -> CreateFileW(CONIN$) ->
 # WriteConsoleInputW -> FreeConsole) proven by a standalone research prototype.
+#
+# -EnterOnly (v1.4 Fable switch, src/fable-switch.js): skip cycle 1 entirely and send
+# ONLY the lone Enter cycle. Used after each Brink-typed slash command: a lone Enter
+# confirms a cache-confirm dialog ("Switch model?" / "Change effort level?", default
+# focus Yes) when one opened, and is a no-op on an empty prompt otherwise. -Text is
+# optional (may be empty) in that mode. Without -EnterOnly every parameter binds and
+# behaves exactly as before (-Text stays mandatory).
+[CmdletBinding(DefaultParameterSetName='Type')]
 param(
   [Parameter(Mandatory=$true)][int]$TargetPid,
-  [Parameter(Mandatory=$true)][string]$Text,
+  [Parameter(Mandatory=$true, ParameterSetName='Type')]
+  [Parameter(ParameterSetName='EnterOnly')]
+  [string]$Text,
+  [Parameter(Mandatory=$true, ParameterSetName='EnterOnly')][switch]$EnterOnly,
   [string]$LogFile = $null
 )
 
@@ -21,7 +32,7 @@ function L($m) {
   [System.IO.File]::WriteAllLines($LogFile, $lines)
 }
 
-L "INJECTOR START pid=$PID targetPid=$TargetPid text='$Text'"
+L "INJECTOR START pid=$PID targetPid=$TargetPid enterOnly=$([bool]$EnterOnly) text='$Text'"
 
 $src = @"
 using System;
@@ -130,17 +141,23 @@ function Send-Records($tgtPid, $records) {
   return $result
 }
 
-# Cycle 1: text only, no trailing Enter.
-$textRecs = New-Object System.Collections.Generic.List[object]
-foreach ($ch in $Text.ToCharArray()) {
-  $textRecs.Add([ConInj]::MakeKey($ch, 0, $true))
-  $textRecs.Add([ConInj]::MakeKey($ch, 0, $false))
-}
-L "Built $($textRecs.Count) text INPUT_RECORDs"
-$c1 = Send-Records $TargetPid $textRecs.ToArray()
-L "Cycle 1 (text) => attached=$($c1.attached) written=$($c1.written) expected=$($c1.expected)"
+if ($EnterOnly) {
+  # -EnterOnly: no cycle 1 and no 800ms settle - the caller already waited between
+  # its steps. Only the discrete Enter below is sent.
+  L "EnterOnly: cycle 1 (text) skipped"
+} else {
+  # Cycle 1: text only, no trailing Enter.
+  $textRecs = New-Object System.Collections.Generic.List[object]
+  foreach ($ch in $Text.ToCharArray()) {
+    $textRecs.Add([ConInj]::MakeKey($ch, 0, $true))
+    $textRecs.Add([ConInj]::MakeKey($ch, 0, $false))
+  }
+  L "Built $($textRecs.Count) text INPUT_RECORDs"
+  $c1 = Send-Records $TargetPid $textRecs.ToArray()
+  L "Cycle 1 (text) => attached=$($c1.attached) written=$($c1.written) expected=$($c1.expected)"
 
-Start-Sleep -Milliseconds 800
+  Start-Sleep -Milliseconds 800
+}
 
 # Cycle 2: a lone, discrete Enter - submits the input (see PROVEN FINDING above).
 $enterRecs = @(
@@ -150,7 +167,12 @@ $enterRecs = @(
 $c2 = Send-Records $TargetPid $enterRecs
 L "Cycle 2 (Enter) => attached=$($c2.attached) written=$($c2.written) expected=$($c2.expected)"
 
-$ok = $c1.attached -and $c2.attached -and ($c1.written -eq $c1.expected) -and ($c2.written -eq $c2.expected)
-Write-Output (@{ attached = ($c1.attached -and $c2.attached); written = ($c1.written + $c2.written); expected = ($c1.expected + $c2.expected); ok = [bool]$ok } | ConvertTo-Json -Compress)
+if ($EnterOnly) {
+  $ok = $c2.attached -and ($c2.written -eq $c2.expected)
+  Write-Output (@{ attached = [bool]$c2.attached; written = $c2.written; expected = $c2.expected; ok = [bool]$ok } | ConvertTo-Json -Compress)
+} else {
+  $ok = $c1.attached -and $c2.attached -and ($c1.written -eq $c1.expected) -and ($c2.written -eq $c2.expected)
+  Write-Output (@{ attached = ($c1.attached -and $c2.attached); written = ($c1.written + $c2.written); expected = ($c1.expected + $c2.expected); ok = [bool]$ok } | ConvertTo-Json -Compress)
+}
 L "INJECTOR END ok=$ok"
 if ($ok) { exit 0 } else { exit 1 }

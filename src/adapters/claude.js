@@ -7,8 +7,14 @@ const path = require('path');
 
 const dir = () => process.env.BRINK_DIR || path.join(os.homedir(), '.claude', 'brink');
 
-function readUsage() {
-  const sp = path.join(dir(), 'state.json');
+// The field list below is a deliberate WHITELIST of the two shared windows. The Fable
+// weekly bucket (1.4.0 Fable switch) is NOT carried through here: the statusline payload
+// has no Fable figure at all, so it arrives via fable.json (core/fable.js) and is judged
+// separately in brink.js — never mixed into the 5h/7d numbers decide() works on.
+// `d` (optional): the brink dir to read from — the switch actor and the StopFailure
+// check pass the dir they were given; the hook path keeps the BRINK_DIR default.
+function readUsage(d) {
+  const sp = path.join(typeof d === 'string' && d ? d : dir(), 'state.json');
   if (!fs.existsSync(sp)) return null;
   try {
     const raw = fs.readFileSync(sp, 'utf8');

@@ -4,7 +4,7 @@
 
 Brink pauses Claude Code gracefully at your usage limit, writes a handoff of exactly what was in flight, and — on Windows — resumes your live session in place the moment your quota resets. Elsewhere, you get the pause and the handoff; you resume by hand.
 
-[![tests](https://github.com/LinusPisano/claude-brink/actions/workflows/test.yml/badge.svg)](https://github.com/LinusPisano/claude-brink/actions/workflows/test.yml) [![version](https://img.shields.io/badge/version-1.3.0-blue)](#status) [![platform](https://img.shields.io/badge/Claude%20Code-Windows%20%7C%20macOS%20%7C%20Linux-informational)](#support-matrix) [![license](https://img.shields.io/badge/license-MIT-blue)](#license)
+[![tests](https://github.com/LinusPisano/claude-brink/actions/workflows/test.yml/badge.svg)](https://github.com/LinusPisano/claude-brink/actions/workflows/test.yml) [![version](https://img.shields.io/badge/version-1.4.0-blue)](#status) [![platform](https://img.shields.io/badge/Claude%20Code-Windows%20%7C%20macOS%20%7C%20Linux-informational)](#support-matrix) [![license](https://img.shields.io/badge/license-MIT-blue)](#license)
 
 <!-- DEMO GIF GOES HERE — replace with docs/demo.gif (captured separately: a real pause -> reset -> in-place resume cycle) -->
 <p align="center"><em>[ demo.gif — Brink pausing at the limit, then nudging the same session back to life on reset ]</em></p>
@@ -82,6 +82,13 @@ Brink reads `~/.claude/brink/config.json` (a starter copy is scaffolded there th
 | `watchdog.mode` | `off` | **Opt-in, Windows-only.** The revive-after-kill watchdog (see below). `ask` = notify only; `auto` = revive automatically after the cancel window. Turn on with `brink watchdog on`, not by hand — the daemon needs registering too. |
 | `watchdog.cancel_window_seconds` | `60` | `auto` mode: grace period between the "reviving in Ns" toast and the actual revive. `brink cancel` aborts it. |
 | `watchdog.max_revives_per_hour` | `3` | Global backstop across all sessions (`0` = unlimited). Revives also count toward `resume.max_chain` per session. |
+| `fable.enabled` | `false` | **Opt-in.** Track the Fable weekly limit for sessions running on Fable and switch them to another model at the limit (see [Fable switch](#fable-switch-opt-in)). |
+| `fable.warn` / `fable.pause` | `[90, 95]` / `99` | Fable weekly toast percentages / the percentage at which a Fable session is paused and switched. |
+| `fable.max_age_sec` | `900` | A Fable reading older than this is ignored — the gate allows rather than act on an old number. |
+| `fable.poll.*` | `slow_sec 600`, `mid_sec 120` from `mid_from 80`%, `fast_sec 60` from `fast_from 95`% | Cadence of the tokenless background `/usage` read; `backoff_sec 300` after a failure, `timeout_sec 45`, `lock_sec 90`. |
+| `fable.switch.model` / `.effort` / `.ultracode` | `opus` / `xhigh` / `true` | What the session is switched to. `model` ∈ `opus`, `claude-opus-5-5`, `sonnet`, `default`; `effort` ∈ `low`…`max`; anything else falls back to the default. |
+| `fable.switch.restore_effort_default` | `true` | `/effort` (and `/model`) also save your defaults; this puts the previous saved `effortLevel` / `model` values back after the switch, compare-and-set (the switched session keeps `xhigh`). |
+| `fable.switch.continue_prompt` | *(a default string)* | Typed after the switch. Same guards as `resume.continue_prompt`. |
 
 **Where files live:** Brink never writes into your repo. Everything — `HANDOFF.md`, resume context, the resume log — lives under `~/.claude/brink/<project-slug>/<session-id>/`, keyed off your project path so it never collides and never shows up in `git status`. Run **`brink handoff`** to print the newest one without hunting for the path yourself.
 
@@ -94,6 +101,7 @@ brink handoff                                      print the newest paused sessi
 brink watchdog on [--mode auto|ask] | off | status revive-after-kill daemon (Windows)
 brink revive [<session-id>]                        revive the newest dead mid-work session now
 brink cancel                                       abort a pending auto-revive in its cancel window
+brink fable                                        Fable switch status: reading, poll, sessions on Fable, switches
 brink off | on                                      kill switch — instant disable / re-enable
 brink release <session-id> [--undo]                lift the pause for ONE session only
 brink uninstall [--purge]                          remove cleanly, restores your original statusline
@@ -120,6 +128,27 @@ Safety rails: revives count toward the same `resume.max_chain` cap as scheduled 
 
 Turn it on with `brink watchdog on` (defaults to `auto`; use `--mode ask` for notify-only). `brink doctor` verifies the hooks, the task, and that the daemon is actually alive.
 
+## Fable switch (opt-in)
+
+Fable has its own weekly limit on top of the shared 5h / 7-day windows, and the statusline payload Brink reads does not carry it. With `fable.enabled: true`, a session running on Fable is also judged against that bucket — and at the limit Brink does not wait for a reset: it switches **the same session, in the same terminal window**, to Opus 5.5 at effort `xhigh` with ultracode on, and the work continues.
+
+How it works:
+
+1. **Sensor.** The statusline sensor records which model each session runs. While a Fable session is active, Brink reads the Fable weekly figure in the background by running `claude -p /usage` — a **tokenless** read: zero model calls, no OAuth token touched by Brink (Claude Code does its own auth), about five seconds. The cadence tightens as the meter climbs (every 10 min, every 2 min from 80%, every minute from 95%), backs off after a failure, and falls back to Claude Code's own cached figure. The pause gate runs on subagent tool calls too, so the read keeps going through a fan-out while the main session sits idle.
+2. **Gate.** At `fable.pause` (99%) the next tool call of a Fable session is denied exactly like a usage pause — `HANDOFF.md` written, the in-flight call reported as not run — and the model is told to make no further tool calls and end the turn with a one-line note. Warn percentages (90, 95) are a toast only.
+3. **Switch.** Once the turn has ended (busy marker gone — or the turn ended on an API error or an Esc interrupt, which fire no Stop hook — process alive, transcript quiet), a detached actor types into the session: `/model opus`, `/effort xhigh`, `/effort ultracode on`, then the continue prompt — confirming the "switch model?" dialogs with a lone Enter. Each step is **gated**: the next keystroke only goes in once the session's transcript shows the previous command's own output ("Set model to …", "Set effort level to …", "Ultracode on …") and no new turn has started since the idle check; the first miss stops the sequence (no further command, no continue prompt) with a toast listing the commands to run yourself. The success toast is only sent once model, effort and ultracode are all confirmed. Every command Brink types is checked against a strict in-code allowlist. One switch per session, ever; `brink fable` shows pending and finished switches, and each actor writes `fable-switch.log` next to the session's `HANDOFF.md`.
+
+**The shared windows always win.** If the 5h or 7-day window is at its pause threshold (or projected past it), you get the ordinary wait-for-reset pause and no switch — Opus draws on the same shared windows and would be paused straight away. The same check runs in the `StopFailure` backstop and again in the actor right before it types, so a window that crosses its threshold while the turn winds down holds the switch too (toast; nothing is typed, and a later Fable pause can still switch).
+
+Limits, plainly:
+
+- **The reading lags by up to one poll interval** — a minute at the fast cadence. A heavy fan-out can cross 100% between two reads; then Claude Code ends the turn with its own "You've hit your Fable limit" error. A `StopFailure` hook (installed by `brink init`) is the backstop: for a session Brink knows runs on Fable, that exact error row records Fable at 100% and still lines up the switch for that session.
+- **Windows only, and only a CLI session in Windows Terminal or conhost** — the same keystroke injection in-place resume uses. Claude desktop-app sessions, and terminals Brink cannot type into, get the pause and a toast with the commands to run yourself.
+- **`/effort xhigh` and `/model` also save your defaults** (`effortLevel` for that model, and the top-level `model` — "saved as your default for new sessions"). Brink snapshots those keys before the switch and puts them back afterwards (`fable.switch.restore_effort_default`), so a session you had put on Fable with `/model fable` leaves Fable as the default for new sessions. The restore is compare-and-set: a key only goes back while it still holds what the switch wrote, so an `/effort high` you run in another window is left alone; several sessions switching at once share one snapshot. The switched session keeps its values because Claude Code does not re-read settings mid-session.
+- **Subagents started on Fable stay on Fable.** `/model` changes the main loop only; background agents and workflow agents that were already running keep their model, and once the main session is switched the gate no longer tells their tool calls apart (they can still run into Fable's hard 100%). Let a fan-out finish, or stop it, before relying on the switch.
+- **Headless resumes are not judged by the interactive model.** A `claude --resume -p` run (the headless resume fallback, a watchdog revive) has no statusline, so Brink drops the session's recorded model before it launches one; the next interactive run records it again.
+- It types into your live terminal. That is why it ships **off**; `brink release <session-id>` opts a single session out, `brink off` disables everything.
+
 ## Roadmap
 
 v1 is Claude Code only. Planned next, in no particular order:
@@ -129,7 +158,7 @@ v1 is Claude Code only. Planned next, in no particular order:
 - **GitHub Copilot CLI**
 - **Cursor**
 - Auto-resume for macOS/Linux (launchd/cron equivalents of the Windows Task Scheduler path).
-- **Model-aware weekly thresholds** — the usage meter Brink reads has no model dimension, so a weekly pause can fire on a bucket the session's model may not even be drawing from. Since 1.1.0 the session's model (and any extra rate-limit buckets in the payload) is recorded in state + usage history as groundwork; acting on it waits on a probe of whether the statusline meter is per-model or shared.
+- **Model-aware weekly thresholds** — the statusline meter Brink reads has no model dimension (the 5h / 7-day windows are shared across models). Since 1.4.0 the one model-scoped bucket that matters today, Fable's weekly limit, is tracked separately through the [Fable switch](#fable-switch-opt-in); other per-model buckets would follow the same pattern if they appear.
 
 If you want one of these sooner, open an issue — real usage shapes the order.
 
@@ -148,6 +177,8 @@ If you want one of these sooner, open an issue — real usage shapes the order.
 - **No unattended commits, ever.** Brink blocks a tool call and writes a file. It never touches your branch.
 
 ## Status
+
+**v1.4.0 — the Fable switch.** Opt-in (`fable.enabled`). A session running on Fable is now also judged against the Fable weekly limit, read by a tokenless background `claude -p /usage` (the statusline never carried it). At 99% the session is paused the usual Brink way — deny + `HANDOFF.md` — and then switched in place, same terminal window, to Opus 5.5 at effort `xhigh` with ultracode on, and the task continues. The shared 5h / 7-day windows still take precedence; a `StopFailure` hook backstops a fan-out that crosses 100% between two reads; `brink fable` and `brink doctor` show the state. Also: `brink doctor` classifies the terminal from `CLAUDE_PID` when it runs inside a session, so it stops misreporting it under Git Bash. Re-run `brink init` to wire the new `StopFailure` hook.
 
 **v1.3.0 — the projection stops going blind when the sensor does.** On 2026-08-19 a 10-agent workflow took a 5h window from 75% to 102% inside an 8-minute gap with no reading at all, on a `brink doctor` 16/16-green install. The gate ran throughout — a `stale_` marker written five minutes into the gap proves it — and read the same frozen 75% every time. Two defects, both found by replaying the real `usage-history.jsonl` through this repo's own `projectedDecision()`: the burn-rate projection only woke at `pause - headroom` = 81%, so at 75% it never got a vote; and it measured the rate over the span to *now* while the reading was pinned at `updated_at`, so during a freeze the rate decayed toward zero exactly when it mattered — 4.3/min when the sensor froze, 0.33/min five minutes later. Now the rate is measured over the interval the sensor actually observed and carried across the blind interval to estimate current usage, capped by `projection.blind_cap_sec` so idling alone can't pause you; `projection.headroom` default moves `12 → 20`. Also fixed: contradictory same-second rows in the history (two readings 47 points apart, same session, same second) could be picked as the rate baseline and manufacture a pause out of noise. **Existing installs keep their pinned values** — `brink init` writes every default into your `config.json`, so if yours says `"headroom": 12` you keep 12. Edit it or re-scaffold to pick this up. See `docs/sensor-freeze-report-2026-08-19.md`.
 

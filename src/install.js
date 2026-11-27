@@ -7,6 +7,9 @@
 //   UserPromptSubmit -> node brink.js claude busy   (watchdog: a turn is in flight)
 //   Stop        -> node brink.js claude idle    (watchdog: turn finished cleanly)
 //   SessionEnd  -> node brink.js claude end     (watchdog: clean teardown clears too)
+//   StopFailure -> node brink.js claude stopfail (Fable switch backstop: a turn that died
+//                  on the Fable limit lines up the model switch). Inert unless config
+//                  fable.enabled; Claude Code ignores this hook's output either way.
 //   The three watchdog hooks are inert until config watchdog.mode is set (brink.js
 //   exits before touching disk) — wiring them unconditionally keeps init one-shot.
 //   --statusline also wires the usage sensor in. Claude only pipes rate_limits to the
@@ -46,6 +49,7 @@ const WARN = cmd('brink.js', 'claude', 'warn');
 const BUSY = cmd('brink.js', 'claude', 'busy');
 const IDLE = cmd('brink.js', 'claude', 'idle');
 const END = cmd('brink.js', 'claude', 'end');
+const STOPFAIL = cmd('brink.js', 'claude', 'stopfail');
 const STATUS = cmd('statusline-brink.js');
 
 // BOM-tolerant read. Returns null (NOT {}) on a parse failure so the caller can
@@ -88,6 +92,7 @@ function main() {
   if (addHook(s, 'UserPromptSubmit', BUSY)) changed.push('UserPromptSubmit(busy)');
   if (addHook(s, 'Stop', IDLE)) changed.push('Stop(idle)');
   if (addHook(s, 'SessionEnd', END)) changed.push('SessionEnd(end)');
+  if (addHook(s, 'StopFailure', STOPFAIL)) changed.push('StopFailure(stopfail)');
   // Filename-based, NOT a loose /brink/ substring check: statusline-wrap.js's own
   // filename doesn't contain "brink", so a substring check would only catch an
   // already-wrapped statusLine by accident of the install directory's own name

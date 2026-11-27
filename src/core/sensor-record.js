@@ -90,6 +90,29 @@ function readHistory(dir, limit) {
   } catch { return []; }
 }
 
+// Fable switch sensor hook (v1.4). The statusline payload is the only place a session's
+// model is visible (PreToolUse hook stdin has no model field), so the sensor records it
+// per session (model_<sid>, change-only — refreshes are constant) for the gate to read.
+// A Fable session also keeps the detached Fable-weekly poller alive (core/fable.js
+// maybeSpawnPoll: opt-in via config fable.enabled, cadence + lock checked there).
+// Lazy require + full try/catch: this must never cost or break the sensor.
+function fableSensor(dir, state) {
+  try {
+    const sid = state && state.session_id;
+    const model = state && state.model;
+    if (!sid || typeof model !== 'string' || !model) return;
+    const fable = require('./fable');
+    fable.recordSessionModel(dir, sid, model);
+    if (!fable.isFableModel(model)) return;
+    let cfg = {};
+    try {
+      const raw = fs.readFileSync(path.join(dir, 'config.json'), 'utf8');
+      cfg = JSON.parse(raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw) || {};
+    } catch {}
+    fable.maybeSpawnPoll(dir, fable.fableCfg(cfg));
+  } catch { /* best-effort; the sensor never throws */ }
+}
+
 // The one call a sensor makes per refresh. `incoming` = normalized reading
 // ({five_pct, week_pct, five_reset, week_reset, session_id, cwd}, numbers or null).
 // Returns { state, events, prev } — caller decides how to notify (each statusline
@@ -115,10 +138,11 @@ function recordUsage(dir, incoming, cfg) {
     catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
   } catch { /* next refresh rewrites */ }
   appendHistory(dir, state, now);
+  fableSensor(dir, state);
   let events = [];
   try { events = detectResets(prev, state, cfg || {}); } catch {}
   try { events = events.concat(detectMeterDrops(prev, state)); } catch {}
   return { state, events, prev };
 }
 
-module.exports = { recordUsage, detectMeterDrops, readHistory, HISTORY_FILE };
+module.exports = { recordUsage, detectMeterDrops, readHistory, fableSensor, HISTORY_FILE };

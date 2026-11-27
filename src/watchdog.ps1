@@ -178,6 +178,9 @@ function Invoke-Revive($m, $markerFile, $c, [switch]$Explicit) {
   if (-not (Test-Path -LiteralPath $sdir)) { New-Item -ItemType Directory -Path $sdir -Force -ErrorAction SilentlyContinue | Out-Null }
   $rlog = Join-Path $sdir '.claude-watchdog.log'
 
+  # Fable switch (1.4.0 review): the headless revive has no statusline, so model_<sid>
+  # (the dead interactive run's model, possibly Fable) must not judge it - drop it.
+  try { Remove-Item -LiteralPath (Join-Path $brinkDir ('model_' + ($sid -replace '[^\w.-]', '_'))) -Force -ErrorAction SilentlyContinue } catch { }
   $cargs = @('--resume', $sid, '-p', $c.revive_prompt)
   if ($c.skip_permissions) { $cargs += '--dangerously-skip-permissions' }
   Log "reviving $sid in $proj (chain now $($n + 1))"

@@ -117,4 +117,41 @@ function pauseReason({ pct, window, resetText, file, armed, projected, sid }) {
     `Tell the user: any prompts they send now won't be queued yet (that's coming) — and they can disable Brink for all sessions with \`brink off\`${release}.`;
 }
 
-module.exports = { resumeCfg, shouldArm, armArgs, chainAllowed, pauseReason, DEFAULT_RESUME, DEFAULT_CONTINUE };
+// Fable-switch deny reason (1.4.0). A Fable pause does NOT wait for a reset: when the
+// Fable weekly bucket is nearly spent, Brink switches the SAME session (same terminal,
+// same conversation) to another model by typing slash commands into it once the turn
+// has ended (src/fable-switch.js). That only works if the model actually ENDS the turn,
+// so the reason says so in as many words: no more tool calls, a one-line note, done.
+// `switching` = a switch is really pending for this session (a switch context was
+// written / an actor is running). Same principle as pauseReason's `armed`: never
+// promise an automatic action that is not actually lined up — when it is not, the user
+// gets the manual commands instead. `target` (optional) = {model, effort, ultracode}
+// from the fable.switch config, so the promise names what will really happen.
+function targetLabel(target) {
+  const t = target || {};
+  const m = String(t.model || 'opus');
+  const name = (m === 'opus' || m === 'claude-opus-5-5') ? 'Opus 5.5'
+    : m === 'sonnet' ? 'Sonnet' : m === 'default' ? 'the default model' : m;
+  const effort = t.effort ? ` at effort ${t.effort}` : ' at effort xhigh';
+  const uc = t.ultracode === false ? '' : ' with ultracode on';
+  return { name, full: name + effort + uc, model: m, effort: t.effort || 'xhigh', ultracode: t.ultracode !== false };
+}
+function fableReason({ pct, threshold, file, switching, sid, target }) {
+  const tl = targetLabel(target);
+  const p = Number.isFinite(Number(pct)) ? Math.round(Number(pct)) : '?';
+  const head = `Paused by Brink: this session runs on Fable and the Fable weekly usage limit is at ${p}%` +
+    `${typeof threshold === 'number' ? ` (pause threshold ${threshold}%)` : ''}. `;
+  const denied = 'The tool call that was in flight was denied and did NOT run - nothing this turn said it was doing has taken effect. Re-verify any such action before relying on it. ';
+  const saved = file
+    ? `Your notes and next steps (not your pending actions) are saved to ${file}. `
+    : 'A handoff file could NOT be written - include a short summary of where the task stands in your reply, it is the only record. ';
+  const stop = 'Stop now: make NO further tool calls and end this turn with a one-line note to the user that the session is paused for a model switch. ';
+  const release = sid ? `, or lift the pause for just this session with \`brink release ${sid}\`` : '';
+  const steps = [`/model ${tl.model}`, `/effort ${tl.effort}`].concat(tl.ultracode ? ['/effort ultracode on'] : []).join(', then ');
+  const tail = switching
+    ? `As soon as this turn ends, Brink will switch this session to ${tl.full} and resume the task automatically (it notifies the user if it cannot) - do not run /model yourself and do not start new work.`
+    : `Brink could NOT line up an automatic switch for this session - tell the user to run ${steps} in this window and then ask you to continue${release}.`;
+  return head + denied + saved + stop + tail;
+}
+
+module.exports = { resumeCfg, shouldArm, armArgs, chainAllowed, pauseReason, fableReason, DEFAULT_RESUME, DEFAULT_CONTINUE };

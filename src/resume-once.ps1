@@ -119,6 +119,11 @@ $code = -1
 # without this line a silent resume would leave NO log — the exact blind spot this file
 # exists to close. It also timestamps the attempt itself, not just claude's output.
 Write-LogLine $log "$((Get-Date).ToString('o')) [resume-once] launching claude --resume $Sid (skip=$Skip)"
+# Fable switch (1.4.0 review): a headless `claude -p` run has no statusline, so
+# model_<sid> would keep describing the interactive run this sid last had (possibly
+# Fable) and the Fable gate would judge - and deny - this headless run by it. Drop the
+# stale record; the next interactive run's statusline writes a fresh one.
+try { Remove-Item -LiteralPath (Join-Path $brinkDir ('model_' + ($Sid -replace '[^\w.-]', '_'))) -Force -ErrorAction SilentlyContinue } catch { }
 try {
   # Build args once (splat); Skip only appends the danger flag. Two full command
   # lines diverged in review — the $log redirect had to be added to both.
