@@ -4,7 +4,7 @@
 
 Brink pauses Claude Code gracefully at your usage limit, writes a handoff of exactly what was in flight, and — on Windows — resumes your live session in place the moment your quota resets. Elsewhere, you get the pause and the handoff; you resume by hand.
 
-[![tests](https://github.com/LinusPisano/claude-brink/actions/workflows/test.yml/badge.svg)](https://github.com/LinusPisano/claude-brink/actions/workflows/test.yml) [![version](https://img.shields.io/badge/version-1.4.0-blue)](#status) [![platform](https://img.shields.io/badge/Claude%20Code-Windows%20%7C%20macOS%20%7C%20Linux-informational)](#support-matrix) [![license](https://img.shields.io/badge/license-MIT-blue)](#license)
+[![tests](https://github.com/LinusPisano/claude-brink/actions/workflows/test.yml/badge.svg)](https://github.com/LinusPisano/claude-brink/actions/workflows/test.yml) [![version](https://img.shields.io/badge/version-1.5.0-blue)](#status) [![platform](https://img.shields.io/badge/Claude%20Code-Windows%20%7C%20macOS%20%7C%20Linux-informational)](#support-matrix) [![license](https://img.shields.io/badge/license-MIT-blue)](#license)
 
 <!-- DEMO GIF GOES HERE — replace with docs/demo.gif (captured separately: a real pause -> reset -> in-place resume cycle) -->
 <p align="center"><em>[ demo.gif — Brink pausing at the limit, then nudging the same session back to life on reset ]</em></p>
@@ -89,6 +89,8 @@ Brink reads `~/.claude/brink/config.json` (a starter copy is scaffolded there th
 | `fable.switch.model` / `.effort` / `.ultracode` | `opus` / `xhigh` / `true` | What the session is switched to. `model` ∈ `opus`, `claude-opus-5-5`, `sonnet`, `default`; `effort` ∈ `low`…`max`; anything else falls back to the default. |
 | `fable.switch.restore_effort_default` | `true` | `/effort` (and `/model`) also save your defaults; this puts the previous saved `effortLevel` / `model` values back after the switch, compare-and-set (the switched session keeps `xhigh`). |
 | `fable.switch.continue_prompt` | *(a default string)* | Typed after the switch. Same guards as `resume.continue_prompt`. |
+| `hermes.refresh_sec` | `60` | [Hermes Agent](#hermes-agent-150): how old the background `hermes usage --json` reading may get before a hook starts a refresh (`15`–`3600`). |
+| `hermes.timeout_sec` / `hermes.lock_sec` | `30` / `60` | Hermes poller: kill `hermes usage` after this long / treat a poll lock this old as stale (raised to `timeout_sec + 20`). |
 
 **Where files live:** Brink never writes into your repo. Everything — `HANDOFF.md`, resume context, the resume log — lives under `~/.claude/brink/<project-slug>/<session-id>/`, keyed off your project path so it never collides and never shows up in `git status`. Run **`brink handoff`** to print the newest one without hunting for the path yourself.
 
@@ -102,6 +104,8 @@ brink watchdog on [--mode auto|ask] | off | status revive-after-kill daemon (Win
 brink revive [<session-id>]                        revive the newest dead mid-work session now
 brink cancel                                       abort a pending auto-revive in its cancel window
 brink fable                                        Fable switch status: reading, poll, sessions on Fable, switches
+brink hermes-hooks [--profile <name>] [--yaml]     print the hooks block for a Hermes Agent config.yaml
+brink hermes-poll [--profile <name>]               refresh the Hermes usage reading now and show it
 brink off | on                                      kill switch — instant disable / re-enable
 brink release <session-id> [--undo]                lift the pause for ONE session only
 brink uninstall [--purge]                          remove cleanly, restores your original statusline
@@ -149,9 +153,46 @@ Limits, plainly:
 - **Headless resumes are not judged by the interactive model.** A `claude --resume -p` run (the headless resume fallback, a watchdog revive) has no statusline, so Brink drops the session's recorded model before it launches one; the next interactive run records it again.
 - It types into your live terminal. That is why it ships **off**; `brink release <session-id>` opts a single session out, `brink off` disables everything.
 
+## Hermes Agent (1.5.0)
+
+Brink also guards [Hermes Agent](https://hermes-agent.nousresearch.com) sessions that run on an Anthropic (Claude OAuth) account — same thresholds, same projection, same `brink off` / `brink release`.
+
+**What works:** the pause (`pre_tool_call` is blocked with Hermes' own `{"action":"block"}` and a message telling the model which window, the %, the reset time, to stop starting new work and to summarise where the task stands for you), a `HANDOFF.md` per session (the last user message and the blocked tool call — Hermes keeps sessions in SQLite, so there is no transcript for Brink to read), warn toasts, the staleness warning, burn-rate projection (from a Hermes-only history), the per-session release hatch with Hermes' session id, the kill switch, and the `brink --help` / `doctor` / `version` slice through Hermes' `terminal` tool while paused.
+
+**What doesn't:** no auto-resume (scheduled or in place), no watchdog, no Fable switch — those drive a Claude Code process and terminal and have no Hermes counterpart. After the reset you continue the task yourself.
+
+**The sensor.** Hermes has no statusline, so Brink reads `hermes usage --json` — Hermes does its own OAuth auth (no token ever touches Brink), zero model calls, about three seconds. That is too slow for a hook, so it runs in a detached background poller that writes `~/.claude/brink/hermes/state-<profile>.json`; the hooks only read that file and start a refresh when it is older than `hermes.refresh_sec` (default 60 s; failures back off up to 15 min). Only an `anthropic` document with both the "Current session" (5h) and "Current week" (7d) windows counts — model-scoped rows (Opus week, Sonnet week) are ignored, and anything else (another provider, an API key, a failed fetch) is "no data", which never pauses. Each Hermes profile gets its own reading, read with that profile's `HERMES_HOME`.
+
+**Install the hooks** (Brink never edits Hermes' config):
+
+```bash
+brink hermes-hooks            # prints the block for the default profile's config.yaml
+brink hermes-hooks --profile <name>
+brink hermes-poll             # one refresh now + the parsed state (also shown by brink doctor)
+```
+
+It prints, with the absolute path of your install:
+
+```yaml
+hooks:
+  pre_tool_call:
+    - command: 'node <abs path>/src/brink.js hermes pause'
+      timeout: 10
+  post_tool_call:
+    - command: 'node <abs path>/src/brink.js hermes warn'
+      timeout: 10
+  pre_llm_call:
+    - command: 'node <abs path>/src/brink.js hermes turn'
+      timeout: 10
+```
+
+Merge it into the profile's `config.yaml`. **Hermes hook consent must be granted:** each `(event, command)` pair needs approval once. A foreground `hermes chat` asks on first use; Desktop, the gateway and cron never ask and silently skip an unapproved hook — approve once with `hermes --accept-hooks chat` (or add the exact command strings to the profile's `shell-hooks-allowlist.json`), then check `hermes hooks list` / `hermes hooks doctor`. The hooks are fail-open on purpose (no `fail_closed`): a Brink bug must never block your tools.
+
+Same caveat as Claude Code, sharper: the reading is only refreshed while hooks fire, and a long single tool call (a big `delegate_task`) is not interrupted. Claude Code and Hermes on the same account each pause at their own threshold; their toasts are not deduplicated.
+
 ## Roadmap
 
-v1 is Claude Code only. Planned next, in no particular order:
+v1 is Claude Code first (plus [Hermes Agent](#hermes-agent-150) since 1.5.0). Planned next, in no particular order:
 
 - **Codex CLI** — adapter is already built and field-verified against Codex's own source, but Codex's `rate_limits` data is null upstream today ([openai/codex#14880](https://github.com/openai/codex/issues/14880)), so it can't arm yet.
 - **Gemini CLI**
@@ -177,6 +218,8 @@ If you want one of these sooner, open an issue — real usage shapes the order.
 - **No unattended commits, ever.** Brink blocks a tool call and writes a file. It never touches your branch.
 
 ## Status
+
+**v1.5.0 — Hermes Agent.** Brink's pause now works in [Hermes Agent](#hermes-agent-150) sessions on an Anthropic account: a `pre_tool_call` hook blocks with Hermes' own block JSON, writes `HANDOFF.md`, and honours `brink release` / `brink off`; `post_tool_call` warns; `pre_llm_call` keeps the reading fresh. The sensor is `hermes usage --json` (tokenless — Hermes does the auth) in a detached poller, one reading and one projection history per Hermes profile, never mixed into Claude Code's. No resume, watchdog or Fable switch in Hermes. `brink hermes-hooks` prints the config block, `brink hermes-poll` refreshes on demand. The Claude Code path is unchanged.
 
 **v1.4.0 — the Fable switch.** Opt-in (`fable.enabled`). A session running on Fable is now also judged against the Fable weekly limit, read by a tokenless background `claude -p /usage` (the statusline never carried it). At 99% the session is paused the usual Brink way — deny + `HANDOFF.md` — and then switched in place, same terminal window, to Opus 5.5 at effort `xhigh` with ultracode on, and the task continues. The shared 5h / 7-day windows still take precedence; a `StopFailure` hook backstops a fan-out that crosses 100% between two reads; `brink fable` and `brink doctor` show the state. Also: `brink doctor` classifies the terminal from `CLAUDE_PID` when it runs inside a session, so it stops misreporting it under Git Bash. Re-run `brink init` to wire the new `StopFailure` hook.
 

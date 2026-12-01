@@ -1,6 +1,6 @@
 {
   "name": "claude-brink",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Claude Code stops at the brink — graceful auto-pause + handoff before you hit a usage limit, with optional auto-resume after reset.",
   "license": "MIT",
   "author": "Linus Pisano <pisanolinus@gmail.com>",
@@ -14,6 +14,7 @@
     "usage-limit",
     "rate-limit",
     "auto-pause",
+    "hermes-agent",
     "handoff",
     "notifications"
   ],
@@ -24,7 +25,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node tests/run.js && node tests/core.test.js && node tests/handoff.test.js && node tests/install.test.js && node tests/reset.test.js && node tests/sensor-record.test.js && node tests/projection.test.js && node tests/resume.test.js && node tests/notify.test.js && node tests/cli.test.js && node tests/inject.test.js && node tests/detect.test.js && node tests/target.test.js && node tests/resumectx.test.js && node tests/dispatch.test.js && node tests/paths.test.js && node tests/toast-audit.test.js && node tests/watchdog.test.js && node tests/fable.test.js && node tests/fableswitch.test.js && node tests/fablegate.test.js",
+    "test": "node tests/run.js && node tests/core.test.js && node tests/handoff.test.js && node tests/install.test.js && node tests/reset.test.js && node tests/sensor-record.test.js && node tests/projection.test.js && node tests/resume.test.js && node tests/notify.test.js && node tests/cli.test.js && node tests/inject.test.js && node tests/detect.test.js && node tests/target.test.js && node tests/resumectx.test.js && node tests/dispatch.test.js && node tests/paths.test.js && node tests/toast-audit.test.js && node tests/watchdog.test.js && node tests/fable.test.js && node tests/fableswitch.test.js && node tests/fablegate.test.js && node tests/hermes.test.js",
     "test:ci": "node tests/ci.js",
     "test:console": "node tests/ci.js console",
     "install-hooks": "node src/install.js",

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Brink core driver. Usage: node brink.js <claude|codex> <warn|pause|busy|idle|end|stopfail>
+// Brink core driver. Usage: node brink.js <claude|codex|hermes> <warn|pause|busy|idle|end|stopfail|turn>
+// (hermes, 1.5.0: pause/warn/turn only — turn = pre_llm_call, a detached usage refresh;
+//  see adapters/hermes.js and the Hermes branch at the top of main().)
 // Reads usage via the adapter, decides via the shared threshold engine, then:
 //   warn  -> fires a debounced notification (once per window/band/reset-block)
 //   pause -> Brink WRITES HANDOFF.md itself, then emits the adapter's native deny with a
@@ -54,8 +56,14 @@ function loadRawCfg() {
 function loadAdapter(name) {
   if (name === 'claude') return require('./adapters/claude');
   if (name === 'codex') return require('./adapters/codex');
+  if (name === 'hermes') return require('./adapters/hermes');
   throw new Error('unknown adapter: ' + name);
 }
+// stdio of the detached notify.js child. Hermes (1.5.0) gets 'ignore': its hook runner
+// waits for the hook's pipes to close (subprocess.communicate), so an inherited stderr
+// would hold every pause/warn hook open for as long as the toast takes. Hermes already
+// surfaces the pause itself through the block message.
+let NOTIFY_STDIO = ['ignore', 'ignore', 'inherit'];
 function notify(msg) {
   try {
     // stdio must INHERIT the child's stderr (not 'ignore' -> /dev/null): notify.js's
@@ -65,7 +73,7 @@ function notify(msg) {
     // fallback lands in the terminal. stdin/stdout stay ignored; still detached+unref
     // for fire-and-forget (the child self-times-out).
     const c = spawn('node', [path.join(__dirname, 'notify.js'), msg],
-      { detached: true, stdio: ['ignore', 'ignore', 'inherit'], windowsHide: true });
+      { detached: true, stdio: NOTIFY_STDIO, windowsHide: true });
     c.on('error', () => {}); // async spawn failure must never crash the hook
     c.unref();
   } catch {}
@@ -200,10 +208,13 @@ function readStdin() {
 // call site in main()): the read-only slice of the brink CLI may pass a paused gate.
 // Shared by the usage pause and the Fable pause so both hold exactly the same line.
 const SAFE_BRINK_SUBCOMMANDS = new Set(['doctor', 'version', 'help', '--version', '--help', '-v', '-h']);
-function isSafeBrinkCall(hook) {
+// adapterName (1.5.0): Hermes' shell tool is `terminal` (tool_input.command, as for
+// Bash/PowerShell). Accepted for the Hermes adapter only, so the Claude gate is unchanged.
+function isSafeBrinkCall(hook, adapterName) {
   try {
     const toolCmd = String((hook && hook.tool_input && hook.tool_input.command) || '');
-    const shellTool = hook && (hook.tool_name === 'Bash' || hook.tool_name === 'PowerShell');
+    const shellTool = hook && (hook.tool_name === 'Bash' || hook.tool_name === 'PowerShell'
+      || (adapterName === 'hermes' && hook.tool_name === 'terminal'));
     if (shellTool && /^[ \t]*brink(\.cmd)?([ \t]+[\w.:\\/-]+)*[ \t]*$/.test(toolCmd)) {
       const parts = toolCmd.trim().split(/[ \t]+/);
       const sub = (parts[1] || '').toLowerCase(); // '' = bare `brink`, which prints help
@@ -553,6 +564,25 @@ async function main() {
 
   if (fs.existsSync(HATCH)) process.exit(0);           // kill switch
 
+  // Hermes Agent (1.5.0): pause (pre_tool_call), warn (post_tool_call) and turn
+  // (pre_llm_call) only. Everything Claude Code-specific — watchdog markers, the
+  // StopFailure backstop, scheduled / in-place resume, the Fable gate and switch — has
+  // no Hermes counterpart and never runs for this adapter.
+  const isHermes = adapterName === 'hermes';
+  let hermesHook = null;
+  if (isHermes) {
+    NOTIFY_STDIO = 'ignore';
+    if (mode !== 'pause' && mode !== 'warn' && mode !== 'turn') process.exit(0);
+    // turn: remember the user's message for the handoff and start a detached usage
+    // refresh when one is due. Prints nothing; the turn is never delayed or blocked.
+    if (mode === 'turn') {
+      try { adapter.onTurn(await readStdin()); } catch { /* never break a turn */ }
+      process.exit(0);
+    }
+    // The adapter needs the payload's profile before it can read anything.
+    hermesHook = await readStdin();
+  }
+
   // Watchdog marker modes run before the usage read: they must work when the
   // sensor has no data yet (first prompt of a session) and must never be blocked
   // by a usage-file problem. Guarded exit-0 like every other hook path.
@@ -566,7 +596,7 @@ async function main() {
     try { await stopFailure(adapterName); } catch { /* never break a session */ }
     process.exit(0);
   }
-  const usage = adapter.readUsage();
+  const usage = isHermes ? adapter.readUsage(hermesHook) : adapter.readUsage();
   if (!usage) {
     // No shared-window data => never act blind on 5h/7d. The Fable gate has its own
     // source (fable.json), so it still gets its say on the pause path.
@@ -581,21 +611,28 @@ async function main() {
   // overlaps the warn bands) but climbing fast toward it -> pause pre-emptively, before
   // a long tool call can blow through it mid-flight (where no check runs and no pause
   // is possible). core/shared-windows.js; projection errors never break the verdict.
-  const d = sharedDecision(usage, rawCfg, mode === 'pause' ? () => readHistory(DIR, 80) : null, Math.floor(Date.now() / 1000));
+  // Hermes readings have their own per-profile history (written by the poller), so the
+  // projection works there too without mixing them into Claude's usage-history.jsonl.
+  const history = mode !== 'pause' ? null
+    : isHermes ? () => adapter.readHistory(hermesHook, 80) : () => readHistory(DIR, 80);
+  const d = sharedDecision(usage, rawCfg, history, Math.floor(Date.now() / 1000));
   // Staleness guard — MUST run before the allow-exit below. A frozen state.json almost
   // always reads LOW, so `d.action` is `allow` in exactly the case this guard exists
   // for; putting it after the exit would make it dead code (the same shape as the
   // projection's `=== 'allow'` wiring bug). Advisory only: it never changes `d`.
   try {
     const st = stalenessCheck(usage, stalenessCfg(rawCfg), Math.floor(Date.now() / 1000));
-    if (st) {
+    // Hermes: a refresh already in flight is about to replace the reading — no toast.
+    if (st && !(isHermes && adapter.pollRunning(hermesHook))) {
       fs.mkdirSync(DIR, { recursive: true });
       // Keyed on the frozen stamp itself: while the sensor stays stuck the key never
       // changes, so this notifies once per freeze instead of once per tool call.
       const sflag = path.join(DIR, `stale_${adapterName}_${usage.updated_at}`.replace(/[^\w.-]/g, '_'));
       if (!fs.existsSync(sflag)) {
         fs.writeFileSync(sflag, '');
-        notify(`Brink: usage data is ${Math.round(st.age_sec / 60)} min stale - the last reading (${Math.round(usage.five_pct)}% 5h) may be far behind. Background work (a Workflow or subagent fan-out) can burn the window without refreshing it.`);
+        notify(isHermes
+          ? `Brink (Hermes): usage data is ${Math.round(st.age_sec / 60)} min stale - the last reading (${Math.round(usage.five_pct)}% 5h) may be far behind. The background \`hermes usage --json\` refresh is failing or not running - check: brink hermes-poll`
+          : `Brink: usage data is ${Math.round(st.age_sec / 60)} min stale - the last reading (${Math.round(usage.five_pct)}% 5h) may be far behind. Background work (a Workflow or subagent fan-out) can burn the window without refreshing it.`);
       }
     }
   } catch { /* advisory only — never let the guard break the gate */ }
@@ -614,7 +651,7 @@ async function main() {
   const once = (msg) => { if (!fs.existsSync(flag)) { fs.writeFileSync(flag, ''); notify(msg); } };
 
   if (mode === 'warn' && d.action === 'warn') {
-    once(`Brink: ${d.window} usage at ${Math.round(d.pct)}%`);
+    once(`Brink${isHermes ? ' (Hermes)' : ''}: ${d.window} usage at ${Math.round(d.pct)}%`);
     process.exit(0);
   }
 
@@ -651,7 +688,7 @@ async function main() {
     // What remains is exactly what the original defect needed: the agent can discover its
     // options (`brink --help`) and diagnose (`brink doctor`) without being able to act.
     // (The check itself lives in isSafeBrinkCall() above — the Fable pause shares it.)
-    if (isSafeBrinkCall(hook)) process.exit(0);
+    if (isSafeBrinkCall(hook, adapterName)) process.exit(0);
 
     // Prefer the hook's own session_id — the shared state.json may hold another
     // concurrent session's id (multi-window finding). Computed BEFORE the handoff
@@ -669,6 +706,26 @@ async function main() {
     try {
       if (ctx_sid && fs.existsSync(path.join(DIR, 'released_' + paths.sanitizeSid(ctx_sid)))) process.exit(0);
     } catch { /* hatch is best-effort; fall through to the normal deny */ }
+
+    // Hermes (1.5.0): notify once, write HANDOFF.md, block — and nothing else. No
+    // resume-ctx, no scheduler job, no watchdog: those target a Claude Code process.
+    // The project anchor is the payload's cwd (CLAUDE_PROJECT_DIR could leak in from a
+    // Claude Code session that launched Hermes and would name the wrong project).
+    if (isHermes) {
+      const hcwd = hook.cwd || process.cwd();
+      const hrt = resetText(d.reset);
+      const hout = path.join(paths.sessionDir(DIR, hcwd, ctx_sid), 'HANDOFF.md');
+      let hfile = '';
+      try {
+        hfile = writeHandoff({ outPath: hout, pct: d.pct, window: d.window, resetText: hrt,
+          isGit: fs.existsSync(path.join(hcwd, '.git')), events: adapter.handoffEvents(hook) }) || '';
+      } catch {}
+      once(`Brink (Hermes): paused${d.projected ? ' pre-emptively' : ''} - ${d.window} at ${Math.round(d.pct)}% - disable: brink off`);
+      const out = adapter.denyOutput(adapter.pauseReason({ pct: d.pct, window: d.window, resetText: hrt, file: hfile, projected: d.projected, sid: ctx_sid }));
+      if (out.stdout) process.stdout.write(out.stdout);
+      if (out.stderr) process.stderr.write(out.stderr);
+      process.exit(out.exitCode || 0);
+    }
 
     // Project ROOT, not shell cwd: hook.cwd drifts with mid-session `cd`s, and
     // `claude --resume` is project-scoped — a resume launched from the drifted dir

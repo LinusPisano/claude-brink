@@ -52,8 +52,10 @@ function detectMeterDrops(prev, cur) {
 }
 
 // Best-effort append + size-triggered prune. History must never break the sensor.
-function appendHistory(dir, state, now) {
-  const p = path.join(dir, HISTORY_FILE);
+// `file` (optional, 1.5.0): another history file name in `dir` — the Hermes poller keeps
+// its own per-profile history so its readings never mix into Claude's.
+function appendHistory(dir, state, now, file) {
+  const p = path.join(dir, file || HISTORY_FILE);
   const line = JSON.stringify({
     t: now,
     five_pct: state.five_pct, week_pct: state.week_pct,
@@ -80,9 +82,9 @@ function appendHistory(dir, state, now) {
 // Read the newest `limit` history entries (ascending order preserved; malformed
 // lines dropped). Used by the gate's burn-rate projection — a missing/corrupt
 // history just means no projection this check.
-function readHistory(dir, limit) {
+function readHistory(dir, limit, file) {
   try {
-    const raw = fs.readFileSync(path.join(dir, HISTORY_FILE), 'utf8');
+    const raw = fs.readFileSync(path.join(dir, file || HISTORY_FILE), 'utf8');
     const lines = raw.split('\n').filter(Boolean);
     return (limit ? lines.slice(-limit) : lines)
       .map((l) => { try { return JSON.parse(l); } catch { return null; } })
@@ -145,4 +147,4 @@ function recordUsage(dir, incoming, cfg) {
   return { state, events, prev };
 }
 
-module.exports = { recordUsage, detectMeterDrops, readHistory, fableSensor, HISTORY_FILE };
+module.exports = { recordUsage, detectMeterDrops, readHistory, appendHistory, fableSensor, HISTORY_FILE };

@@ -60,8 +60,11 @@ function fenceSafe(s) {
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
 }
 
-function writeHandoff({ transcriptPath, outPath, pct, window, resetText, isGit }) {
-  const events = transcriptPath ? readTranscript(transcriptPath) : [];
+// `events` (optional, 1.5.0): transcript-shaped events supplied by the caller instead of
+// a transcript file — Hermes keeps its sessions in SQLite, so its adapter synthesizes
+// the last user message + the blocked tool call. Ignored when a transcriptPath is given.
+function writeHandoff({ transcriptPath, outPath, pct, window, resetText, isGit, events: given }) {
+  const events = transcriptPath ? readTranscript(transcriptPath) : (Array.isArray(given) ? given : []);
   const { lastUser, actions, usedExternal } = summarize(events);
   const lines = [
     '# HANDOFF - paused by Brink',

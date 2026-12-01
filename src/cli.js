@@ -8,6 +8,8 @@
 //   brink revive      manually revive the newest dead mid-work session
 //   brink cancel      abort a pending watchdog auto-revive (inside its cancel window)
 //   brink fable       Fable switch at a glance: config, reading, poll, sessions, switches
+//   brink hermes-hooks  print the Hermes Agent config.yaml hooks block (never writes it)
+//   brink hermes-poll   one forced Hermes usage refresh (`hermes usage --json`) + the state
 //   brink version
 // Born from the 2026-07-04 launch review: the kill switch, the doctor, and a TRUE
 // npm install story collapse into this file.
@@ -405,6 +407,31 @@ function doctor() {
     }
   }
 
+  // 4f. Hermes Agent (1.5.0). Info/warn only: the Hermes adapter is optional and has its
+  // own sensor (`hermes usage --json` via a detached poller), one reading per profile.
+  {
+    let hc = null; try { hc = require('./core/hermes'); } catch {}
+    let files = [];
+    try { files = fs.readdirSync(path.join(DIR, 'hermes')).filter((f) => /^state-.+\.json$/.test(f)); } catch {}
+    if (!hc) warn('hermes: module failed to load');
+    else if (!files.length) info('hermes: no Hermes reading yet (wire the hooks: brink hermes-hooks; refresh now: brink hermes-poll)');
+    else {
+      for (const f of files) {
+        const prof = f.replace(/^state-/, '').replace(/\.json$/, '');
+        const raw = hc.readStateRaw(DIR, prof) || {};
+        const ps = hc.readPollState(DIR, prof);
+        const tail = ps && ps.fail_count ? ` - last poll FAILED (${ps.fail_count}x): ${String(ps.last_error || '-').slice(0, 140)}` : '';
+        if (raw.valid === true) {
+          const age = nowSec() - Number(raw.updated_at);
+          check(`hermes [${prof}]: ${Math.round(raw.five_pct)}% 5h / ${Math.round(raw.week_pct)}% 7d, ${ageText(age)} old${tail}`,
+            age <= 1800 && !(ps && ps.fail_count), 'reading is old or the last poll failed - run: brink hermes-poll --profile ' + prof, true);
+        } else {
+          warn(`hermes [${prof}]: no usable reading - ${String(raw.error || 'unknown').slice(0, 160)}${tail}`);
+        }
+      }
+    }
+  }
+
   // 5. live notification (real toast on Windows) — the step unit tests can never prove
   if (argv.includes('--no-toast') || process.env.BRINK_SILENT) warn('notification test skipped (--no-toast/BRINK_SILENT)');
   else {
@@ -633,6 +660,67 @@ function fableStatus() {
 
 function version() { return (readJson(path.join(SRC, '..', 'package.json')) || {}).version || '?'; }
 
+// ---- Hermes Agent (1.5.0) ----
+// hermes-hooks: PRINT the hooks block for a Hermes profile's config.yaml. Never writes
+// it: Hermes asks for consent per (event, command) on first use, and the profile config
+// is the user's file.
+function hermesHomeGuess(profile) {
+  const base = process.env.HERMES_HOME && !profile ? process.env.HERMES_HOME
+    : os.platform() === 'win32' ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'hermes')
+      : path.join(os.homedir(), '.hermes');
+  return profile && profile !== 'default' ? path.join(base, 'profiles', profile) : base;
+}
+function hermesHookCommand(mode) {
+  const script = path.join(SRC, 'brink.js').replace(/\\/g, '/');
+  // Hermes splits the command itself (shlex, no shell); quote only when needed.
+  const q = /\s/.test(script) ? `"${script}"` : script;
+  return `node ${q} hermes ${mode}`;
+}
+function hermesHooksSnippet() {
+  const y = (s) => `'${String(s).replace(/'/g, "''")}'`; // YAML single-quoted scalar
+  return [
+    'hooks:',
+    '  pre_tool_call:',
+    `    - command: ${y(hermesHookCommand('pause'))}`,
+    '      timeout: 10',
+    '  post_tool_call:',
+    `    - command: ${y(hermesHookCommand('warn'))}`,
+    '      timeout: 10',
+    '  pre_llm_call:',
+    `    - command: ${y(hermesHookCommand('turn'))}`,
+    '      timeout: 10',
+  ].join('\n');
+}
+function hermesHooks() {
+  const prof = getOpt('--profile', null);
+  const profile = typeof prof === 'string' ? prof : null;
+  if (argv.includes('--yaml')) { console.log(hermesHooksSnippet()); return; }
+  console.log(`# Brink for Hermes Agent - add this to ${path.join(hermesHomeGuess(profile), 'config.yaml').replace(/\\/g, '/')}`);
+  console.log('# (merge into an existing `hooks:` block if the profile already has one). Brink never');
+  console.log('# writes this file. Hermes hooks need consent per (event, command): a foreground');
+  console.log('# `hermes chat` asks on first use; Desktop / gateway / cron never ask and skip unapproved');
+  console.log('# hooks - approve once with `hermes --accept-hooks chat` (or add the exact commands to the');
+  console.log("# profile's shell-hooks-allowlist.json). Verify: hermes hooks list / hermes hooks doctor.");
+  console.log('# No matcher on pre_tool_call on purpose: every tool call is gated. Fail-open (the');
+  console.log('# default) is deliberate - a Brink bug must never block your tools.');
+  console.log(hermesHooksSnippet());
+}
+// hermes-poll: one forced, synchronous `hermes usage --json` refresh, then the result.
+async function hermesPoll() {
+  const hc = require('./core/hermes');
+  const { pollOnce } = require('./hermes-poll');
+  const prof = getOpt('--profile', 'default');
+  const key = hc.profileKey(typeof prof === 'string' ? prof : 'default');
+  const t0 = Date.now();
+  const r = await pollOnce({ dir: DIR, profile: key, force: true });
+  console.log(`brink hermes-poll [profile ${key}] - ${r.ok ? 'ok' : 'FAILED'} in ${((Date.now() - t0) / 1000).toFixed(1)}s${r.error ? ': ' + r.error : ''}`);
+  console.log(`state (${hc.statePath(DIR, key)}):`);
+  console.log(JSON.stringify(hc.readStateRaw(DIR, key), null, 2));
+  console.log(`poll (${hc.pollStatePath(DIR, key)}):`);
+  console.log(JSON.stringify(hc.readPollState(DIR, key), null, 2));
+  process.exit(r.ok ? 0 : 1);
+}
+
 function help() {
   console.log(`brink v${version()} - graceful auto-pause + handoff for Claude Code
   brink init [--no-statusline] [--settings <path>]   install hooks + sensor
@@ -645,7 +733,9 @@ function help() {
   brink revive [<session-id>]                        revive the newest dead mid-work session now
   brink cancel                                       abort a pending auto-revive (cancel window)
   brink fable                                        Fable switch status: reading, poll, sessions, switches
+  brink hermes-hooks [--profile <name>] [--yaml]     print the hooks block for a Hermes Agent config.yaml
+  brink hermes-poll [--profile <name>]               refresh the Hermes usage reading now and show it
   brink version`);
 }
 
-({ init, off, on, release, uninstall, doctor, handoff, watchdog, revive, cancel, fable: fableStatus, version: () => console.log(version()), '--version': () => console.log(version()), help }[cmd] || (() => { console.error(`unknown command: ${cmd}`); help(); process.exit(1); }))();
+({ init, off, on, release, uninstall, doctor, handoff, watchdog, revive, cancel, fable: fableStatus, 'hermes-hooks': hermesHooks, 'hermes-poll': () => hermesPoll().catch((e) => { console.error('brink hermes-poll: ' + ((e && e.message) || e)); process.exit(1); }), version: () => console.log(version()), '--version': () => console.log(version()), help }[cmd] || (() => { console.error(`unknown command: ${cmd}`); help(); process.exit(1); }))();

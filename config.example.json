@@ -70,5 +70,11 @@
       "step_delay_ms": 2500,
       "continue_prompt": "Brink: the Fable weekly limit reached 99%. This session now runs Opus 5.5 at effort xhigh with ultracode on. Continue the task you were doing before the pause - do not redo finished work."
     }
+  },
+  "_hermes_comment": "Hermes Agent (1.5.0), used only when the Hermes hooks are wired (brink hermes-hooks). The sensor is `hermes usage --json` (tokenless: Hermes does its own OAuth auth, zero model calls, ~3 s), run by a detached background poller - never on the hook path. refresh_sec = how old the reading may get before a hook starts a refresh (failures back off up to 15 min). timeout_sec = kill a hung `hermes usage` after this long; lock_sec = a poll lock older than this is stale (raised to timeout_sec + 20). Thresholds, projection and staleness above apply to Hermes too.",
+  "hermes": {
+    "refresh_sec": 60,
+    "timeout_sec": 30,
+    "lock_sec": 60
   }
 }
