@@ -70,6 +70,7 @@ Brink reads `~/.claude/brink/config.json` (a starter copy is scaffolded there th
 | `thresholds.seven_day.pause` | `95` | % of the 7-day window at which Brink pauses. |
 | `thresholds.*.warn` | `[warn1, warn2]` | Earlier heads-up percentages (notification only, no pause). |
 | `projection.headroom` | `20` | How far below the pause threshold the burn-rate projection starts looking (so from `93 - 20 = 73%` on the 5h window). Raised from `12` after the 2026-08-19 sensor freeze, where the projection never got a vote. |
+| `projection.windows` | `["five_hour", "seven_day"]` | Which windows the projection may pause **early**. `["five_hour"]` keeps the 5h projection and leaves the weekly window on its raw `seven_day.pause` threshold only (field report 2026-12-03: a weekly pre-emptive pause at 83%). Unknown or empty lists fall back to both; use `projection.enabled: false` to turn the projection off. |
 | `projection.blind_cap_sec` | `300` | Caps how far a measured burn rate may be carried across a **frozen** reading when estimating current usage. Bounds the estimate so idling can't pause you. |
 | `notify.desktop` | `true` | Desktop notifications on/off. |
 | `resume.enabled` | `false` | **Opt-in.** Turns on auto-resume after a reset. |

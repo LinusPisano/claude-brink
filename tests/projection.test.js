@@ -69,6 +69,19 @@ eq('weekly projects', pw && pw.windowKey, 'seven_day');
 const pb = projectedDecision(usage(85, 90), [sample(300, 80, 78)], CFG, PROJ, NOW);
 // five: 85 + 1*10 = 95 vs 93 (+2); weekly: 90 + 2.4*10 = 114 vs 95 (+19) -> weekly
 eq('urgency picks weekly', pb && pb.windowKey, 'seven_day');
+// projection.windows (field report 2026-12-03): weekly opted out -> weekly never pauses early
+const P5 = projectionCfg({ projection: { windows: ['five_hour'] } });
+eq('windows parsed', P5.windows, ['five_hour']);
+eq('windows default both', projectionCfg({}).windows, ['five_hour', 'seven_day']);
+eq('windows unknown-only falls back', projectionCfg({ projection: { windows: ['bogus'] } }).windows, ['five_hour', 'seven_day']);
+eq('windows non-array falls back', projectionCfg({ projection: { windows: 'seven_day' } }).windows, ['five_hour', 'seven_day']);
+eq('weekly opted out => null', projectedDecision(usage(20, 88), [sample(300, 20, 78)], CFG, P5, NOW), null);
+// both eligible but weekly opted out -> the 5h window still pauses early
+const pb5 = projectedDecision(usage(85, 90), [sample(300, 80, 78)], CFG, P5, NOW);
+eq('weekly opted out, 5h still projects', pb5 && pb5.windowKey, 'five_hour');
+// legacy proj object without .windows (callers building it by hand) keeps both
+const legacy = { ...PROJ }; delete legacy.windows;
+eq('legacy proj without windows', (projectedDecision(usage(20, 88), [sample(300, 20, 78)], CFG, legacy, NOW) || {}).windowKey, 'seven_day');
 // empty history -> null
 eq('no samples => null', projectedDecision(usage(85, 20), [], CFG, PROJ, NOW), null);
 

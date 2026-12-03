@@ -74,7 +74,20 @@ function projectionCfg(raw) {
     // staleness budget so there is one number for "how long a reading is worth
     // anything", not two that can drift apart.
     blind_cap_sec: num(p.blind_cap_sec, stalenessCfg(raw).max_age_sec, 0, 3600),
+    // Which windows the projection may pause early (field report 2026-12-03: a weekly
+    // pre-emptive pause at 83% when the user wants the weekly window to stop at its raw
+    // threshold only). Default both. Unknown names are dropped; an empty or all-unknown
+    // list falls back to the default rather than silently disabling the projection —
+    // use enabled:false for that.
+    windows: projWindows(p.windows),
   };
+}
+
+const PROJ_WINDOWS = ['five_hour', 'seven_day'];
+function projWindows(v) {
+  if (!Array.isArray(v)) return PROJ_WINDOWS.slice();
+  const w = PROJ_WINDOWS.filter((k) => v.includes(k));
+  return w.length ? w : PROJ_WINDOWS.slice();
 }
 
 // samples: usage-history.jsonl entries ({t, five_pct, week_pct, five_reset,
@@ -109,7 +122,9 @@ function projectedDecision(usage, samples, cfg, proj, nowSec) {
   ];
   let best = null;
   let bestUrgency = -Infinity;
+  const allowed = Array.isArray(proj.windows) ? proj.windows : PROJ_WINDOWS;
   for (const w of windows) {
+    if (!allowed.includes(w.key)) continue;         // projection.windows opt-out
     const cur = usage[w.pctKey];
     const curReset = usage[w.resetKey];
     const spec = cfg[w.key] || {};
