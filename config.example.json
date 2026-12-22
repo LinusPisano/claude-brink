@@ -71,6 +71,19 @@
       "continue_prompt": "Brink: the Fable weekly limit reached 99%. This session now runs Opus 5.5 at effort xhigh with ultracode on. Continue the task you were doing before the pause - do not redo finished work."
     }
   },
+  "_usage_poll_comment": "Opt-in background reading of the 5h / 7-day windows (1.6.0), for sessions that have no statusline to report them: the Claude desktop app, headless runs, and a background fan-out while the main session waits. The hooks start `claude -p /usage` in the background (zero model calls; Claude Code does its own auth) when the reading is older than slow_sec, mid_sec from mid_from % of the 5h window (or week_from % of the weekly one), fast_sec from fast_from %. A terminal session keeps the reading fresh by itself, so then nothing extra runs. Failures back off from backoff_sec up to an hour. timeout_sec = kill a hung read after this long; lock_sec = a lock older than this is stale (raised to timeout_sec + 20).",
+  "usage_poll": {
+    "enabled": false,
+    "slow_sec": 300,
+    "mid_sec": 120,
+    "fast_sec": 60,
+    "mid_from": 50,
+    "fast_from": 80,
+    "week_from": 90,
+    "backoff_sec": 300,
+    "timeout_sec": 45,
+    "lock_sec": 90
+  },
   "_hermes_comment": "Hermes Agent (1.5.0), used only when the Hermes hooks are wired (brink hermes-hooks). The sensor is `hermes usage --json` (tokenless: Hermes does its own OAuth auth, zero model calls, ~3 s), run by a detached background poller - never on the hook path. refresh_sec = how old the reading may get before a hook starts a refresh (failures back off up to 15 min). timeout_sec = kill a hung `hermes usage` after this long; lock_sec = a poll lock older than this is stale (raised to timeout_sec + 20). Thresholds, projection and staleness above apply to Hermes too.",
   "hermes": {
     "refresh_sec": 60,

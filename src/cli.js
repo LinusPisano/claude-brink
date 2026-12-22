@@ -255,6 +255,16 @@ function doctor() {
   // clobbering it — that's Brink-wired too, not just the direct statusline-brink.js case.
   const statusLineWired = !!(s && s.statusLine && /statusline-brink\.js|statusline-wrap\.js|state\.json/.test(JSON.stringify(s.statusLine)));
 
+  // Background 5h/7d read (1.6.0, opt-in): with it on, an old reading is normal between
+  // sessions (the next prompt or tool call replaces it), and what proves the sensor broken
+  // is a failing read, not a silent statusline.
+  let upoll = null;
+  try {
+    const up = require('./core/usage-poll');
+    if (up.usagePollCfg(readJson(path.join(DIR, 'config.json')) || {}).enabled) upoll = up.readPollState(DIR) || { last_ok: null, fail_count: 0, last_error: null };
+  } catch {}
+  const upollOk = !!upoll && upoll.fail_count === 0;
+
   // Task 11: a FRESH state.json is direct, unfakeable proof the sensor is running RIGHT
   // NOW, no matter what the statusLine command string looks like. Freshness ALONE is the
   // liveness proof — NOT freshness+usage: an API-key/Bedrock setup writes a fresh
@@ -266,6 +276,12 @@ function doctor() {
   // couldn't see that and warned anyway).
   if (stateFresh) {
     check('statusline sensor wired', true, '');
+  } else if (upollOk) {
+    ok('usage read in the background (usage_poll), no statusline needed - ' +
+      (upoll.last_ok ? `last read ${ageText(nowSec() - upoll.last_ok)} ago, ` : 'no read yet, ') + 'the next prompt or tool call refreshes it');
+  } else if (upoll) {
+    check('usage read in the background (usage_poll)', false,
+      `failing (${upoll.fail_count}x): ${String(upoll.last_error || '-').slice(0, 160)} - Brink will NOT pause you`);
   } else if (state === null) {
     // Never written yet — could just be a brand-new install with no session run so far.
     // Not a proven failure, so it's loud only when NOTHING is wired at all (nothing will
@@ -283,7 +299,7 @@ function doctor() {
     check('statusline sensor wired', false,
       'sensor not running - state.json is ' +
       (!stateFresh ? `stale (last write ${Math.round(stateAgeMin)} min ago)` : 'missing usage data') +
-      ' - Brink will NOT pause you (start a Claude session; if it persists, run brink init or merge the sensor)');
+      ' - Brink will NOT pause you (start a Claude session; if it persists, run brink init or merge the sensor. Sessions in the Claude desktop app have no statusline: set usage_poll.enabled in config.json)');
   }
 
   // 2. kill switch
@@ -294,7 +310,7 @@ function doctor() {
   if (state === null) warn('state.json not written yet - start a Claude Code session, then re-run doctor');
   else {
     ok('state.json exists and parses');
-    check('state is fresh (<30 min)', stateFresh, `last write ${Math.round(stateAgeMin)} min ago - no active session, or the sensor is not running`, true);
+    if (!upollOk) check('state is fresh (<30 min)', stateFresh, `last write ${Math.round(stateAgeMin)} min ago - no active session, or the sensor is not running`, true);
     check('usage data present', hasUsage,
       'sensor runs but rate_limits are empty - API-key/Bedrock setups may not receive usage data; Brink cannot arm', true);
   }

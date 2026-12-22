@@ -222,32 +222,33 @@ function markedDegraded(o) {
   return isObj(o) && (DEGRADED.test(String(o.status || '')) || DEGRADED.test(String(o.state || '')));
 }
 
-// Depth-first search for any `limits` array holding a Fable row. Returns the LAST
-// match (the newest report wins if a stream carries several). Bounded depth.
-function findFableLimit(node, depth, degraded) {
+// Depth-first search for any `limits` array holding a row `match` accepts. Returns the
+// LAST match (the newest report wins if a stream carries several). Bounded depth.
+function findLimit(node, depth, degraded, match) {
   if (depth > 12 || node === null || typeof node !== 'object') return null;
   let hit = null;
   if (Array.isArray(node)) {
-    for (const v of node) { const h = findFableLimit(v, depth + 1, degraded); if (h) hit = h; }
+    for (const v of node) { const h = findLimit(v, depth + 1, degraded, match); if (h) hit = h; }
     return hit;
   }
   const deg = degraded || markedDegraded(node);
   if (Array.isArray(node.limits)) {
     for (const e of node.limits) {
-      if (isFableLimit(e) && limitPct(e) !== null) hit = { entry: e, degraded: deg };
+      if (match(e) && limitPct(e) !== null) hit = { entry: e, degraded: deg };
     }
   }
   for (const [k, v] of Object.entries(node)) {
     if (k === 'limits' || v === null || typeof v !== 'object') continue;
-    const h = findFableLimit(v, depth + 1, deg);
+    const h = findLimit(v, depth + 1, deg, match);
     if (h) hit = h;
   }
   return hit;
 }
 
-// Detailed variant for the poller (it records WHY a poll gave no data).
+// One limits[] row out of `claude -p /usage` stream-json output, with the reason when
+// there is none. `what` names the row in that reason (1.6.0: shared with usage-poll.js).
 // -> { result: {pct, resets_at} | null, error: string | null }
-function parseUsageDetailed(text) {
+function parseLimitRow(text, match, what) {
   if (typeof text !== 'string' || !text.trim()) return { result: null, error: 'empty output' };
   let parsedAny = false;
   let hit = null;
@@ -257,13 +258,18 @@ function parseUsageDetailed(text) {
     let o;
     try { o = JSON.parse(s); } catch { continue; }
     parsedAny = true;
-    const h = findFableLimit(o, 0, false);
+    const h = findLimit(o, 0, false, match);
     if (h) hit = h;
   }
   if (!parsedAny) return { result: null, error: 'no JSON lines in output' };
-  if (!hit) return { result: null, error: 'no Fable weekly row in usage report' };
+  if (!hit) return { result: null, error: `no ${what} row in usage report` };
   if (hit.degraded) return { result: null, error: 'usage report is seeded/unavailable (stale)' };
   return { result: { pct: limitPct(hit.entry), resets_at: toEpochSec(hit.entry.resets_at) }, error: null };
+}
+
+// Detailed variant for the poller (it records WHY a poll gave no data).
+function parseUsageDetailed(text) {
+  return parseLimitRow(text, isFableLimit, 'Fable weekly');
 }
 
 // stream-json lines of `claude -p /usage` -> {pct, resets_at(epoch s)|null} | null.
@@ -280,7 +286,7 @@ function parseCachedUsage(obj, now) {
     const fetched = toEpochSec(obj.fetchedAtMs);
     if (fetched === null) return null;
     if (t - fetched > CACHE_MAX_AGE_SEC) return null;
-    const hit = findFableLimit(isObj(obj.utilization) ? obj.utilization : obj, 0, false);
+    const hit = findLimit(isObj(obj.utilization) ? obj.utilization : obj, 0, false, isFableLimit);
     if (!hit || hit.degraded) return null;
     return { pct: limitPct(hit.entry), resets_at: toEpochSec(hit.entry.resets_at), fetched_at: Math.min(fetched, t) };
   } catch { return null; }
@@ -393,8 +399,10 @@ function pollInterval(pct, cfg) {
   return p.slow_sec;
 }
 
-function readPollState(dir) {
-  const o = readJson(path.join(dir, POLL_FILE));
+// `file` (optional, 1.6.0) in the poll-state and lock helpers below: another file name in
+// `dir` - the shared-window poller (core/usage-poll.js) keeps its own state and lock.
+function readPollState(dir, file) {
+  const o = readJson(path.join(dir, file || POLL_FILE));
   if (!isObj(o)) return null;
   return {
     last_attempt: toEpochSec(o.last_attempt),
@@ -404,8 +412,8 @@ function readPollState(dir) {
   };
 }
 
-function writePollState(dir, st) {
-  return writeJsonAtomic(path.join(dir, POLL_FILE), {
+function writePollState(dir, st, file) {
+  return writeJsonAtomic(path.join(dir, file || POLL_FILE), {
     last_attempt: st.last_attempt == null ? null : st.last_attempt,
     last_ok: st.last_ok == null ? null : st.last_ok,
     fail_count: st.fail_count | 0,
@@ -414,21 +422,21 @@ function writePollState(dir, st) {
 }
 
 // The lock's age in seconds (mtime based), or null when there is no lock.
-function lockAge(dir, now) {
-  try { return now - Math.floor(fs.statSync(path.join(dir, LOCK_FILE)).mtimeMs / 1000); } catch { return null; }
+function lockAge(dir, now, file) {
+  try { return now - Math.floor(fs.statSync(path.join(dir, file || LOCK_FILE)).mtimeMs / 1000); } catch { return null; }
 }
 
-function lockHeld(dir, cfg, now) {
-  const age = lockAge(dir, now);
+function lockHeld(dir, cfg, now, file) {
+  const age = lockAge(dir, now, file);
   if (age === null) return false;
   const ttl = asFableCfg(cfg).poll.lock_sec;
   return age < ttl && age > -ttl; // far-future mtime (clock jump) counts as stale
 }
 
 // O_EXCL create; a lock older than poll.lock_sec is stolen. -> true when we own it.
-function tryLock(dir, cfg, now, token) {
+function tryLock(dir, cfg, now, token, file) {
   const t = typeof now === 'number' ? now : nowSec();
-  const p = path.join(dir, LOCK_FILE);
+  const p = path.join(dir, file || LOCK_FILE);
   try { fs.mkdirSync(dir, { recursive: true }); } catch {}
   for (let i = 0; i < 2; i++) {
     try {
@@ -437,23 +445,23 @@ function tryLock(dir, cfg, now, token) {
       return true;
     } catch (e) {
       if (!e || e.code !== 'EEXIST') return false;
-      if (lockHeld(dir, cfg, t)) return false;
+      if (lockHeld(dir, cfg, t, file)) return false;
       try { fs.unlinkSync(p); } catch {}
     }
   }
   return false;
 }
 
-function lockToken(dir) {
-  const o = readJson(path.join(dir, LOCK_FILE));
+function lockToken(dir, file) {
+  const o = readJson(path.join(dir, file || LOCK_FILE));
   return isObj(o) && typeof o.token === 'string' ? o.token : null;
 }
 
 // Release only a lock we own (token match) — never someone else's. No token = force.
-function releaseLock(dir, token) {
+function releaseLock(dir, token, file) {
   try {
-    if (token && lockToken(dir) !== token) return false;
-    fs.unlinkSync(path.join(dir, LOCK_FILE));
+    if (token && lockToken(dir, file) !== token) return false;
+    fs.unlinkSync(path.join(dir, file || LOCK_FILE));
     return true;
   } catch { return false; }
 }
@@ -529,6 +537,7 @@ module.exports = {
   readFreshFable,
   parseUsageOutput,
   parseUsageDetailed,
+  parseLimitRow,
   parseCachedUsage,
   extractCachedUsage,
   recordSessionModel,

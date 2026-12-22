@@ -103,6 +103,7 @@ function killTree(child) {
 }
 
 let current = null; // the running claude child, for the hard-stop timer in main()
+function killCurrent() { try { if (current) killTree(current); } catch {} }
 
 // Run claude once. -> Promise<{ ok, stdout, error }>
 function runUsage(target, timeoutMs) {
@@ -163,7 +164,7 @@ async function main() {
   // Hard stop: whatever happens below, never outlive the lock (fableCfg keeps lock_sec
   // >= timeout_sec + 20) and never leave a claude child behind.
   const hard = setTimeout(() => {
-    try { if (current) killTree(current); } catch {}
+    killCurrent();
     fable.releaseLock(dir, token);
     process.exit(0);
   }, (cfg.poll.timeout_sec + 15) * 1000);
@@ -211,4 +212,5 @@ if (require.main === module) {
   main().catch(() => {}).then(() => process.exit(0));
 }
 
-module.exports = { USAGE_ARGS, resolveClaude };
+// runUsage / killCurrent: shared with the 5h/7d poller (src/usage-poll.js, 1.6.0).
+module.exports = { USAGE_ARGS, resolveClaude, runUsage, killCurrent };

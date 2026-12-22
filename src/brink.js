@@ -583,6 +583,23 @@ async function main() {
     hermesHook = await readStdin();
   }
 
+  // Background 5h/7d read (1.6.0, opt-in via usage_poll.enabled). The statusline is the
+  // only other thing that writes state.json, and sessions without one (the Claude desktop
+  // app, headless runs) left this gate judging hours-old numbers. Runs on every prompt and
+  // tool call but costs a couple of stats unless a read is due; detached, so nothing here
+  // waits for it. A throw must never break the gate.
+  let usagePoll = null; // {inFlight} once the feature is on, for the stale warning below
+  if (adapterName === 'claude' && (mode === 'pause' || mode === 'warn' || mode === 'busy')) {
+    try {
+      const up = require('./core/usage-poll');
+      const uc = up.usagePollCfg(loadRawCfg());
+      if (uc.enabled) {
+        up.maybeSpawnPoll(DIR, uc);
+        usagePoll = { inFlight: up.pollRunning(DIR, uc) };
+      }
+    } catch { /* fall back to whatever the statusline last wrote */ }
+  }
+
   // Watchdog marker modes run before the usage read: they must work when the
   // sensor has no data yet (first prompt of a session) and must never be blocked
   // by a usage-file problem. Guarded exit-0 like every other hook path.
@@ -622,8 +639,8 @@ async function main() {
   // projection's `=== 'allow'` wiring bug). Advisory only: it never changes `d`.
   try {
     const st = stalenessCheck(usage, stalenessCfg(rawCfg), Math.floor(Date.now() / 1000));
-    // Hermes: a refresh already in flight is about to replace the reading — no toast.
-    if (st && !(isHermes && adapter.pollRunning(hermesHook))) {
+    // A refresh already in flight is about to replace the reading — no toast.
+    if (st && !(isHermes && adapter.pollRunning(hermesHook)) && !(usagePoll && usagePoll.inFlight)) {
       fs.mkdirSync(DIR, { recursive: true });
       // Keyed on the frozen stamp itself: while the sensor stays stuck the key never
       // changes, so this notifies once per freeze instead of once per tool call.
@@ -632,7 +649,7 @@ async function main() {
         fs.writeFileSync(sflag, '');
         notify(isHermes
           ? `Brink (Hermes): usage data is ${Math.round(st.age_sec / 60)} min stale - the last reading (${Math.round(usage.five_pct)}% 5h) may be far behind. The background \`hermes usage --json\` refresh is failing or not running - check: brink hermes-poll`
-          : `Brink: usage data is ${Math.round(st.age_sec / 60)} min stale - the last reading (${Math.round(usage.five_pct)}% 5h) may be far behind. Background work (a Workflow or subagent fan-out) can burn the window without refreshing it.`);
+          : `Brink: usage data is ${Math.round(st.age_sec / 60)} min stale - the last reading (${Math.round(usage.five_pct)}% 5h) may be far behind. ${usagePoll ? 'The background usage read is failing - check: brink doctor' : 'Background work (a Workflow or subagent fan-out) can burn the window without refreshing it.'}`);
       }
     }
   } catch { /* advisory only — never let the guard break the gate */ }
